@@ -25,7 +25,7 @@ else
   rm -f "$check_stderr"
 fi
 if [ ! -f "$INDEX_DB_PATH" ]; then
-  missing+=("教材索引が見つかりません: $INDEX_DB_PATH（apps/demo-api/README.md の手順で生成）")
+  missing+=("教材索引が見つかりません: ${INDEX_DB_PATH}（apps/demo-api/README.md の手順で生成）")
 fi
 
 if [ ${#missing[@]} -gt 0 ]; then
