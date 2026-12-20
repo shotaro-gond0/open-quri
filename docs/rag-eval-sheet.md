@@ -1,6 +1,6 @@
 # RAG評価シート
 
-判定は ○・△・× で記入する。質問の正解と根拠資料は [rag-eval-questions.md](rag-eval-questions.md) を参照。
+判定は ○・△・× で記入する。質問の正解と根拠資料は `apps/demo-api/data/rag-eval-questions.md`（講座資料の内容を含むためコミットしない）を参照。
 
 | # | 質問 | 判定（○・△・×） | 一言メモ |
 |---|---|---|---|
