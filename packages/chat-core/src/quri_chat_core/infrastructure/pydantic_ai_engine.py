@@ -173,6 +173,7 @@ _ANSWER_RULES = (
     "and mention the course or lecture name in your response.\n"
     "When the keyword_search or vector_search tool is available, always use it before answering "
     "to reference relevant course material.\n"
+    "Make sure to check all the available reference documents and include relevant answer statement from them."
     "If no relevant information is found in course materials, say so clearly, then you may "
     "answer using general knowledge when the question can be answered safely. In that case, "
     "make clear in the response that the answer is a general-knowledge supplement and not "
