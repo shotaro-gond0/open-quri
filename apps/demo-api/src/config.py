@@ -1,11 +1,33 @@
 """AgentSettings - アプリケーション設定"""
 
+import sys
 from typing import Literal
 
 from pydantic_settings import BaseSettings
 
+# 検索ツール 1 回あたりに AI へ返す件数（top_k）の既定値
+DEFAULT_TOP_K = 5
+
+# 検索ツール 1 回あたりに返す件数（top_k）。
+# 次の変数が定義されていればその値を、コメントアウトされていれば既定値（DEFAULT_TOP_K = 5）を使う。
+# キーワード検索は上位 N ブロック、ベクトル検索は上位 N チャンク（同じブロックの重複を含む）を返す。
+KEYWORD_SEARCH_TOP_K = 5
+VECTOR_SEARCH_TOP_K = 15
+
 # チャット応答と質問の埋め込みに使う API の提供元。索引を作るときにも同じ値を使う
 LlmProviderName = Literal["openai", "gemini"]
+
+
+def configured_top_k(name: str) -> int:
+    """このモジュールに変数 `name` が定義されていればその値を、なければ既定値を返す。
+
+    Raises:
+        ValueError: 値が 1 以上の整数でない場合（設定の誤りを起動時に知らせる）
+    """
+    value = getattr(sys.modules[__name__], name, DEFAULT_TOP_K)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} は 1 以上の整数にしてください（現在の値: {value!r}）")
+    return value
 
 
 class AgentSettings(BaseSettings):

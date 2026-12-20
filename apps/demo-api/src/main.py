@@ -16,7 +16,7 @@ from quri_chat_core.retriever import build_retrieval_tool_factory
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from src.application.chat import ChatUseCase
-from src.config import AgentSettings, LlmProviderName
+from src.config import AgentSettings, LlmProviderName, configured_top_k
 from src.infrastructure.catalog_query_service import CatalogQueryService
 from src.infrastructure.chat_db import init_chat_db
 from src.infrastructure.index_db import connect_index, ensure_index_embedding_model
@@ -120,7 +120,7 @@ def create_app(
         ensure_index_embedding_model(_index_conn, embedder.model)
         # ツール名・説明は matsuolab/quri の検索ツール（keyword_search_tool / material_search_tool）と同一にする
         keyword_factory = build_retrieval_tool_factory(
-            SqliteKeywordRetriever(_index_conn),
+            SqliteKeywordRetriever(_index_conn, top_k=configured_top_k("KEYWORD_SEARCH_TOP_K")),
             tool_name="keyword_search",
             description=(
                 "Search course materials by keyword using ILIKE matching.\n\n"
@@ -131,7 +131,9 @@ def create_app(
             ),
         )
         vector_factory = build_retrieval_tool_factory(
-            SqliteVectorRetriever(_index_conn, embedder),
+            SqliteVectorRetriever(
+                _index_conn, embedder, top_k=configured_top_k("VECTOR_SEARCH_TOP_K")
+            ),
             tool_name="vector_search",
             description=(
                 "Search course materials by semantic similarity.\n\nArgs:\n    query: Search query\n"
