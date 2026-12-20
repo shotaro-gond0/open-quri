@@ -18,6 +18,8 @@ from quri_chat_core.domain.errors import ScopeResolutionError
 from quri_chat_core.domain.value_objects.resolved_scope import ResolvedScope
 from quri_chat_core.domain.value_objects.scope import CourseScope, LectureScope, Scope
 
+from src.infrastructure.index_db import run_locked
+
 # 教材の改訂日時プレースホルダー（index.sqlite は改訂日を持たない）
 _FIXED_REVISED_AT = datetime(2024, 1, 1, tzinfo=UTC)
 
@@ -56,31 +58,33 @@ class CatalogQueryService:
     # ──────────────────────────────────────────────────────
 
     async def get_courses(self) -> list[CourseWithLectures]:
-        return await asyncio.to_thread(self._get_courses_sync)
+        return await asyncio.to_thread(run_locked, self._get_courses_sync)
 
     async def get_course(self, slug: str) -> CourseDetail | None:
-        return await asyncio.to_thread(self._get_course_sync, slug)
+        return await asyncio.to_thread(run_locked, self._get_course_sync, slug)
 
     async def get_lectures(self, course_slug: str) -> list[LectureListItem] | None:
         """講義一覧を返す。course_slug が存在しない場合は None。"""
-        return await asyncio.to_thread(self._get_lectures_sync, course_slug)
+        return await asyncio.to_thread(run_locked, self._get_lectures_sync, course_slug)
 
     async def get_lecture(self, course_slug: str, lecture_slug: str) -> LectureDetail | None:
-        return await asyncio.to_thread(self._get_lecture_sync, course_slug, lecture_slug)
+        return await asyncio.to_thread(
+            run_locked, self._get_lecture_sync, course_slug, lecture_slug
+        )
 
     async def get_materials_by_course(self, course_slug: str) -> list[MaterialListItem] | None:
         """コースの教材一覧を返す。course_slug が存在しない場合は None。"""
-        return await asyncio.to_thread(self._get_materials_by_course_sync, course_slug)
+        return await asyncio.to_thread(run_locked, self._get_materials_by_course_sync, course_slug)
 
     async def get_materials_by_lecture(
         self, course_slug: str, lecture_slug: str
     ) -> list[MaterialListItem] | None:
         return await asyncio.to_thread(
-            self._get_materials_by_lecture_sync, course_slug, lecture_slug
+            run_locked, self._get_materials_by_lecture_sync, course_slug, lecture_slug
         )
 
     async def get_material(self, material_id: UUID) -> MaterialDetail | None:
-        return await asyncio.to_thread(self._get_material_sync, material_id)
+        return await asyncio.to_thread(run_locked, self._get_material_sync, material_id)
 
     async def resolve_scope(self, scope: Scope | None) -> ResolvedScope | None:
         """スコープ slug を人間が読める名前に解決する。
@@ -90,7 +94,7 @@ class CatalogQueryService:
         """
         if scope is None:
             return None
-        return await asyncio.to_thread(self._resolve_scope_sync, scope)
+        return await asyncio.to_thread(run_locked, self._resolve_scope_sync, scope)
 
     # ──────────────────────────────────────────────────────
     # Sync implementation

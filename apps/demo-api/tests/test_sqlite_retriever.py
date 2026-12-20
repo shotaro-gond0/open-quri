@@ -1,6 +1,9 @@
 """SqliteKeywordRetriever / SqliteVectorRetriever のテスト"""
 
+import asyncio
 import sqlite3
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -232,3 +235,45 @@ class TestEnsureIndexEmbeddingModel:
 
         with pytest.raises(IndexEmbeddingModelMismatchError):
             ensure_index_embedding_model(index_conn, other_dimensions)
+
+
+class TestConcurrentIndexAccess:
+    """共有の索引接続を複数スレッドが同時に使わないこと
+
+    sqlite3 の接続を同時に使うとプロセスごと落ちる（SIGSEGV）ことがあるため、
+    キーワード検索とベクトル検索を同時に呼んでも、問い合わせが重ならないことを確かめる。
+    """
+
+    async def test_キーワード検索とベクトル検索を同時に呼んでも問い合わせが重ならない(
+        self, index_conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        active = 0
+        max_active = 0
+        guard = threading.Lock()
+
+        def slow(original):  # type: ignore[no-untyped-def]
+            def wrapper(*args, **kwargs):  # type: ignore[no-untyped-def]
+                nonlocal active, max_active
+                with guard:
+                    active += 1
+                    max_active = max(max_active, active)
+                time.sleep(0.05)
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    with guard:
+                        active -= 1
+
+            return wrapper
+
+        keyword = SqliteKeywordRetriever(index_conn)
+        vector = SqliteVectorRetriever(index_conn, FakeEmbedder())
+        monkeypatch.setattr(keyword, "_search_sync", slow(keyword._search_sync))
+        monkeypatch.setattr(vector, "_search_sync", slow(vector._search_sync))
+
+        await asyncio.gather(
+            *[keyword.search("パーセプトロン") for _ in range(4)],
+            *[vector.search(NN_TEXT) for _ in range(4)],
+        )
+
+        assert max_active == 1

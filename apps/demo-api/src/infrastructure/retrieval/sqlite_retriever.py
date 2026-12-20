@@ -22,6 +22,7 @@ from uuid import UUID
 from quri_chat_core.domain.retrieval import RetrievedBlock
 
 from src.infrastructure.embeddings import Embedder
+from src.infrastructure.index_db import run_locked
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +125,9 @@ class SqliteKeywordRetriever:
         course_slug: str | None = None,
         lecture_slug: str | None = None,
     ) -> list[RetrievedBlock]:
-        return await asyncio.to_thread(self._search_sync, query, course_slug, lecture_slug)
+        return await asyncio.to_thread(
+            run_locked, self._search_sync, query, course_slug, lecture_slug
+        )
 
     def _search_sync(
         self,
@@ -200,7 +203,9 @@ class SqliteVectorRetriever:
             self._top_k,
         )
         embedding = await self._embedder.embed(query)
-        results = await asyncio.to_thread(self._search_sync, embedding, course_slug, lecture_slug)
+        results = await asyncio.to_thread(
+            run_locked, self._search_sync, embedding, course_slug, lecture_slug
+        )
         logger.info("RAG 検索完了: returned=%d", len(results))
         return results
 

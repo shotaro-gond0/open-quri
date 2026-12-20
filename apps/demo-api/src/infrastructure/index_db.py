@@ -8,10 +8,25 @@
 """
 
 import sqlite3
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 SCHEMA_VERSION = "2"
+
+# connect_index が返す接続は check_same_thread=False で全リクエストが共有する。
+# sqlite3.Connection は複数スレッドから同時に使うとメモリが壊れてプロセスごと落ちることがある
+# （AI がキーワード検索とベクトル検索を同時に呼ぶと起きる）ため、索引への問い合わせは
+# run_locked 経由で 1 本ずつ実行する。
+_INDEX_LOCK = threading.RLock()
+
+
+def run_locked(fn: Callable[..., Any], *args: Any) -> Any:
+    """共有の索引接続を使う同期処理を、他スレッドと重ならないように実行する"""
+    with _INDEX_LOCK:
+        return fn(*args)
 
 
 @dataclass(frozen=True)
