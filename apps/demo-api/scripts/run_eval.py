@@ -1,6 +1,6 @@
 """RAG評価用の質問セットを順に実行し、人が判定できる Markdown を質問ごとに書き出す
 
-docs/rag-eval-questions.md の表（# | 質問 | 正解 | 根拠資料）を読み、質問ごとに新しいスレッドで
+data/rag-eval-questions.md の表（# | 質問 | 正解 | 根拠資料）を読み、質問ごとに新しいスレッドで
 demo-api の POST /v1/chat に送る。回答（SSE）、サーバのコンソールに出る trace、traces.jsonl の
 記録を集めて、`q01.md` … と `index.md`（一覧）を出力ディレクトリに書く。
 
@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_QUESTIONS = APP_DIR.parent.parent / "docs" / "rag-eval-questions.md"
+DEFAULT_QUESTIONS = APP_DIR / "data" / "rag-eval-questions.md"
 DEFAULT_INDEX_DB = APP_DIR / "data" / "index.sqlite"
 DEFAULT_COURSE_SLUG = "aie-2026"
 TRACE_START = "--- trace ---"
