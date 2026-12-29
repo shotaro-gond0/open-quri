@@ -777,6 +777,35 @@ describe('useChatStream', () => {
     expect(entry.messages[1].content).toBe('途中まで生成された')
   })
 
+  it('SSE error イベント(chatgpt_plan_limit_exceeded)で、プランの利用上限に達したことを表示する', async () => {
+    const requestId = 'req-plan-limit'
+    vi.spyOn(await import('../stores/chatStore'), 'generateId').mockReturnValue(requestId)
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      createSSEResponse([
+        sseEvent({ type: 'start', messageId: 'm-1' }),
+        sseEvent({
+          type: 'data-thread',
+          data: { threadId: 'srv-plan-limit', requestToken: requestId },
+        }),
+        sseEvent({ type: 'error', errorCode: 'chatgpt_plan_limit_exceeded', errorText: 'test' }),
+        sseEvent({ type: 'finish', reason: 'error' }),
+        'data: [DONE]\n\n',
+      ])
+    )
+
+    const { result } = renderHook(() => useChatStream(), { wrapper: TestWrapper })
+
+    act(() => {
+      result.current.sendMessage('テスト')
+    })
+
+    await waitForStreamComplete('srv-plan-limit')
+
+    const { error } = useChatStore.getState().threads.get('srv-plan-limit')!
+    expect(error).toBe('ChatGPTのプランの利用上限に達したため、回答を生成できませんでした。')
+  })
+
   it('SSE error イベント(weekly_usage_limit_exceeded)で理由とリセット時刻を表示し生成済みテキストを保持する(quri#1639)', async () => {
     const requestId = 'req-weekly-limit'
     vi.spyOn(await import('../stores/chatStore'), 'generateId').mockReturnValue(requestId)
@@ -1134,6 +1163,86 @@ describe('useChatStream', () => {
     // 編集モードを復帰させないと、入力中の編集文が消えて書き直しを強いられる
     expect(entry.editingMessageId).toBe('u-follow')
   })
+
+  const FAILED = [
+    sseEvent({ type: 'error', errorCode: 'generation_failed', errorText: 'failed' }),
+    sseEvent({ type: 'finish', reason: 'error' }),
+    'data: [DONE]\n\n',
+  ]
+  const GENERATION_ERROR = 'AIの応答を生成できませんでした'
+  it.each([
+    [
+      'プロジェクト',
+      'update_project',
+      { status: 'saved', project_id: 'p-1' },
+      FAILED,
+      GENERATION_ERROR,
+      true,
+    ],
+    [
+      '教材',
+      'write_html_artifact',
+      { status: 'saved', artifact_id: 'a-1' },
+      FAILED,
+      GENERATION_ERROR,
+      true,
+    ],
+    ['断られた変更', 'update_project', { status: 'refused' }, FAILED, GENERATION_ERROR, false],
+    [
+      '提案',
+      'propose_project',
+      { status: 'proposed', proposal_id: 'pp-1' },
+      FAILED,
+      GENERATION_ERROR,
+      false,
+    ],
+    [
+      '終了通知が届かずに閉じたとき',
+      'update_project',
+      { status: 'saved', project_id: 'p-1' },
+      [],
+      '保存結果を確認できませんでした',
+      true,
+    ],
+  ])(
+    '編集送信が失敗して置換前へ戻るとき、済んだ変更があれば保存されていることを伝える: %s',
+    async (_, toolName, result, ending, error, saved) => {
+      const threadId = 'thread-edit-saved'
+      useChatStore
+        .getState()
+        .setMessages(threadId, [
+          { id: 'u-old', role: 'user', content: 'old', timestamp: 1, sequenceId: 'seq-old' },
+        ])
+      vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+        createSSEResponse([
+          sseEvent({ type: 'start', messageId: 'a-new' }),
+          sseEvent({ type: 'data-thread', data: { threadId, requestToken: 'x' } }),
+          sseEvent({ type: 'tool-input-start', toolCallId: 'call-1', toolName }),
+          sseEvent({
+            type: 'tool-output-available',
+            toolCallId: 'call-1',
+            output: { result: JSON.stringify(result) },
+          }),
+          ...ending,
+        ])
+      )
+      const { result: hook } = renderHook(() => useChatStream(threadId), { wrapper: TestWrapper })
+
+      act(() => {
+        hook.current.sendMessage('new', {
+          threadId,
+          parent: { type: 'root' },
+          editMessageId: 'u-old',
+        })
+      })
+      await waitForStreamComplete(threadId)
+
+      const entry = useChatStore.getState().threads.get(threadId)!
+      expect(entry.messages.map((message) => message.content)).toEqual(['old'])
+      expect(entry.error).toContain(error)
+      expect(entry.error?.includes('それまでに行った変更は保存されています。')).toBe(saved)
+    }
+  )
 
   it('編集送信を保存前に中断したら置換前の枝へロールバックする', async () => {
     vi.spyOn(await import('../stores/chatStore'), 'generateId').mockReturnValue('req-edit-abort')
@@ -1748,6 +1857,103 @@ describe('useChatStream', () => {
     })
   })
 
+  describe('回答の途中で接続が切れたあとの保存結果の確認', () => {
+    const THREAD = 'thread-lost'
+    const saved = (sequenceId: string, role: 'user' | 'assistant', content: string) => ({
+      message_id: `${role}-${sequenceId}`,
+      sequence_id: sequenceId,
+      parent_sequence_id: null,
+      sibling_index: 0,
+      sibling_count: 1,
+      sibling_ids: [sequenceId],
+      role,
+      content,
+      sent_at: '2026-01-01T00:00:00Z',
+      references: [],
+    })
+    const before = [saved('seq-1', 'user', 'q1'), saved('seq-1', 'assistant', 'a1')]
+
+    /** 送信は途中で切り、スレッドの取得には threadResponse を返す */
+    async function sendAndLoseConnection(threadResponse: () => Response, edit = false) {
+      vi.spyOn(await import('../stores/chatStore'), 'generateId').mockReturnValue('req-lost')
+      useChatStore.getState().setMessages(
+        THREAD,
+        [
+          { id: 'user-seq-1', role: 'user', content: 'q1', timestamp: 1, sequenceId: 'seq-1' },
+          { id: 'a-seq-1', role: 'assistant', content: 'a1', timestamp: 2, sequenceId: 'seq-1' },
+        ],
+        'seq-1'
+      )
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        if ((input as Request).method === 'GET') return threadResponse()
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(sseEvent({ type: 'start', messageId: 'a-2' }))
+            )
+          },
+          pull(controller) {
+            controller.error(new TypeError('network error'))
+          },
+        })
+        return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } })
+      })
+      const { result } = renderHook(() => useChatStream(THREAD), { wrapper: TestWrapper })
+      act(() => {
+        result.current.sendMessage('q2', {
+          threadId: THREAD,
+          ...(edit && { parent: { type: 'root' }, editMessageId: 'user-seq-1' }),
+        })
+      })
+      await waitForStreamComplete(THREAD)
+      return useChatStore.getState().threads.get(THREAD)!
+    }
+
+    const threadWith = (messages: object[], leaf: string) => () =>
+      Response.json({ thread_id: THREAD, messages, current_leaf_sequence_id: leaf })
+
+    it('質問が保存されていたら、再読み込みしなくても続けられるよう、保存された会話を表示する', async () => {
+      const entry = await sendAndLoseConnection(
+        threadWith([...before, saved('seq-2', 'user', 'q2')], 'seq-2')
+      )
+
+      expect(entry.messages.map((message) => message.content)).toEqual(['q1', 'a1', 'q2'])
+      expect(entry.messages.at(-1)?.sequenceId).toBe('seq-2')
+      expect(entry.currentLeafSequenceId).toBe('seq-2')
+      expect(entry.versionStateIsStale).toBe(false)
+      expect(entry.error).toBeNull()
+    })
+
+    it('編集した質問が保存されていたら、編集前に戻さず、保存された枝を表示する', async () => {
+      const entry = await sendAndLoseConnection(
+        threadWith([saved('seq-2', 'user', 'q2')], 'seq-2'),
+        true
+      )
+
+      expect(entry.messages.map((message) => message.content)).toEqual(['q2'])
+      expect(entry.editingMessageId).toBeNull()
+      expect(entry.versionStateIsStale).toBe(false)
+    })
+
+    it.each([
+      ['質問が保存されていない', threadWith(before, 'seq-1')],
+      [
+        'ほかの質問だけが増えている',
+        threadWith([...before, saved('seq-9', 'user', 'q9')], 'seq-9'),
+      ],
+      ['会話を取得できない', () => new Response('', { status: 500 })],
+    ])(
+      '%sなら、送った質問を画面に残し、再読み込みまで操作を禁止する',
+      async (_, threadResponse) => {
+        const entry = await sendAndLoseConnection(threadResponse)
+
+        expect(entry.messages.map((message) => message.content)).toEqual(['q1', 'a1', 'q2'])
+        expect(entry.versionStateIsStale).toBe(true)
+        expect(entry.error).toContain('保存結果を確認できませんでした')
+      }
+    )
+  })
+
   describe('data-figure による図を書いている間の表示', () => {
     // 図を見直し終えるまでサーバーは本文を止めるので、その間を phase で示す
     it.each([
@@ -2097,12 +2303,18 @@ describe('useChatStream が教材の変更を知らせる', () => {
     const slideArtifactChanged = vi.fn()
     const htmlArtifactChanged = vi.fn()
     const markdownArtifactChanged = vi.fn()
+    const projectsChanged = vi.fn()
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(createSSEResponse(events))
     const { result } = renderHook(() => useChatStream(), {
       wrapper: ({ children }) => (
         <TestWrapper>
           <PlatformProvider
-            value={{ slideArtifactChanged, htmlArtifactChanged, markdownArtifactChanged }}
+            value={{
+              slideArtifactChanged,
+              htmlArtifactChanged,
+              markdownArtifactChanged,
+              projectsChanged,
+            }}
           >
             {children}
           </PlatformProvider>
@@ -2113,7 +2325,7 @@ describe('useChatStream が教材の変更を知らせる', () => {
       result.current.sendMessage('直して')
     })
     await waitForStreamComplete('server-thread-1')
-    return { slideArtifactChanged, htmlArtifactChanged, markdownArtifactChanged }
+    return { slideArtifactChanged, htmlArtifactChanged, markdownArtifactChanged, projectsChanged }
   }
 
   async function send(events: string[]) {
@@ -2181,5 +2393,42 @@ describe('useChatStream が教材の変更を知らせる', () => {
 
     expect(watched[changed]).toHaveBeenCalledExactlyOnceWith(ARTIFACT_ID)
     expect(watched[other]).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['変更を保存したら 1 回知らせる', 'update_project', 'saved', 1],
+    ['変更を断ったら知らせない', 'update_project', 'refused', 0],
+    ['提案したら 1 回知らせる', 'propose_project', 'proposed', 1],
+  ] as const)('プロジェクトのツールが%s', async (_, toolName, status, times) => {
+    const { projectsChanged } = await sendAndWatch(
+      toolEvents(
+        toolName,
+        JSON.stringify({ status, project_id: ARTIFACT_ID, proposal_id: ARTIFACT_ID })
+      )
+    )
+
+    expect(projectsChanged).toHaveBeenCalledTimes(times)
+  })
+
+  it.each([
+    [
+      '生成が失敗して',
+      [
+        sseEvent({ type: 'error', errorText: '失敗', errorCode: 'generation_failed' }),
+        sseEvent({ type: 'finish', reason: 'error' }),
+        'data: [DONE]\n\n',
+      ],
+    ],
+    ['終了通知が届かずに閉じて', []],
+  ])('回答が届く前に%sも、済んだ変更の記録を質問に残す', async (_, ending) => {
+    const result = JSON.stringify({ status: 'saved', project_id: ARTIFACT_ID })
+    const beforeAnswer = toolEvents('update_project', result).slice(0, 5)
+    await sendAndWatch([...beforeAnswer, ...ending])
+
+    const { messages } = useChatStore.getState().threads.get('server-thread-1')!
+    expect(messages.map((message) => message.role)).toEqual(['user'])
+    expect(messages[0].traceSteps).toMatchObject([
+      { toolName: 'update_project', status: 'completed', output: { result } },
+    ])
   })
 })

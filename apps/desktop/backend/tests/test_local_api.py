@@ -7,11 +7,18 @@ from pathlib import Path
 from typing import Any
 
 from pydantic_ai.messages import ModelMessage, ToolReturnPart
+from pydantic_ai.models import Model
 from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from quri_chat_core.application.chat_engine_event import TextDelta
+from quri_chat_core.infrastructure.pydantic_ai_engine import PydanticAIChatEngine
 
 from quri_desktop_backend.artifacts import HTML, MARKDOWN, SLIDES, ArtifactRepository
-from quri_desktop_backend.local_api import create_chat_engine
+from quri_desktop_backend.html.tools import html_tools
+from quri_desktop_backend.local_api import ConnectedChatEngine, create_chat_engine
+from quri_desktop_backend.local_files.folders import LocalFolders
+from quri_desktop_backend.local_files.tools import local_file_tools
+from quri_desktop_backend.markdown.tools import markdown_tools
+from quri_desktop_backend.slides.tools import slide_tools
 
 
 async def _check(_markdown: str) -> dict[str, Any]:
@@ -55,11 +62,13 @@ def _answer(loads: list[str], tmp_path: Path) -> tuple[str, list[Any], str]:
     sent: list[list[ModelMessage]] = []
     engine = create_chat_engine(
         _loading_model(loads, sent),
-        slide_artifact_repo=ArtifactRepository(tmp_path, kind=SLIDES),
-        slide_check=_check,
-        html_artifact_repo=ArtifactRepository(tmp_path, kind=HTML),
-        html_check=_check,
-        markdown_artifact_repo=ArtifactRepository(tmp_path, kind=MARKDOWN),
+        shared_tools=[
+            *slide_tools(repo=ArtifactRepository(tmp_path, kind=SLIDES), check=_check),
+            *html_tools(repo=ArtifactRepository(tmp_path, kind=HTML), check=_check),
+            *markdown_tools(repo=ArtifactRepository(tmp_path, kind=MARKDOWN)),
+            *local_file_tools(folders=LocalFolders(tmp_path / "local-folders.json")),
+        ],
+        project_tools=[],
     )
 
     async def collect() -> list[Any]:
@@ -98,3 +107,36 @@ def test_一覧にないidや読み込み済みのidの読み込みは断られ_
 
     assert text == "スライドを作りました。"
     assert [isinstance(content, dict) for content in returns] == [False, True, False]
+
+
+def test_answers_with_model_connected_when_message_is_sent() -> None:
+    """AI への接続を替えたら、アプリを起動し直さなくても、次の質問から新しい接続で答える"""
+
+    def answering(text: str) -> FunctionModel:
+        async def stream(_messages: list[ModelMessage], _info: AgentInfo) -> AsyncIterator[str]:
+            yield text
+
+        return FunctionModel(stream_function=stream)
+
+    connected = answering("ChatGPT のプランで答えました。")
+
+    async def current_model() -> Model:
+        return connected
+
+    async def ignore_failure(_model: Model, _error: Exception) -> None:
+        return None
+
+    engine = ConnectedChatEngine(
+        current_model, lambda model: PydanticAIChatEngine(model=model), ignore_failure
+    )
+
+    async def ask() -> str:
+        events = [e async for e in engine.stream_response("質問", ())]
+        return "".join(e.content for e in events if isinstance(e, TextDelta))
+
+    before = asyncio.run(ask())
+    connected = answering("API キーで答えました。")
+    after = asyncio.run(ask())
+
+    assert before == "ChatGPT のプランで答えました。"
+    assert after == "API キーで答えました。"

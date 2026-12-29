@@ -3,7 +3,7 @@
 受講生が、講座の `--trace` と同じ読み方でツールの呼び出しと根拠の申告をターミナルで読み、
 同じ中身を JSONL で分類・集計できるようにする。QURI_TRACE=1 のときだけ使う。
 
-記録はエンジン（chat-core）が組み立てて trace_sink に渡す。エンジンは会話を保存する前に
+記録はエンジン（chat-core）が組み立てて trace_sink に渡す。エンジンは回答を保存する前に
 答え終えるため、保存した会話のスレッドとシーケンスの ID は、保存のあとで足して書き出す。
 記録と保存した会話を結びつけるのに ContextVar を使う。1 回の質問はリクエストごとの 1 つの
 タスクの中で、begin → receive（エンジン）→ complete（保存のあと）の順に進むため、並んで
@@ -33,7 +33,6 @@ _TITLE_WIDTH = 20
 _EXCERPT_CHARS = 40
 
 _REJECTION_LABELS: dict[RejectionReason, str] = {
-    "invalid_uuid": "UUID として読めない ID",
     "not_returned": "検索で返っていない ID",
     "not_visible": "表示可（visible）でない ID",
 }

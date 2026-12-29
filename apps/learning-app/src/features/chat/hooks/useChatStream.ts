@@ -1,15 +1,16 @@
 // SSE イベントスキーマの SSOT は packages/contracts/sse/
 import { useCallback, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import type { ChatStreamEvent } from '@quri/contracts/sse'
+import type { ChatStreamEvent, StreamErrorCode } from '@quri/contracts/sse'
 import type { components } from '@quri/contracts/types'
 import { useClient } from '@/lib/api-context'
 import { usePlatform } from '@/lib/platform'
 import { isAttachableReference, type ScopeRef, type ContextReference } from '../threadContext'
 import { t } from '@/i18n/messages'
 import { useLocaleStore } from '@/stores/localeStore'
-import { generateId, useChatStore, type ChatMessage } from '../stores/chatStore'
+import { generateId, useChatStore, type ChatMessage, type ToolStep } from '../stores/chatStore'
 import { ARTIFACTS, writtenArtifactOf } from '../components/tool-artifact'
+import { projectProposalIdOf, savedProjectIdOf } from '../components/tool-project'
 import {
   collectKnownReferenceLabels,
   restoreReferenceLabels,
@@ -19,6 +20,33 @@ import {
   formatWeeklyUsageLimitResetTime,
   nextWeeklyUsageLimitResetAt,
 } from '../utils/weeklyUsageLimitReset'
+
+/** 教材かプロジェクトを書き、保存したツールの記録か */
+function isSavedChange(step: ToolStep): boolean {
+  return writtenArtifactOf(step) !== null || savedProjectIdOf(step) !== null
+}
+
+function streamErrorMessage(errorCode: StreamErrorCode): string {
+  switch (errorCode) {
+    case 'generation_failed':
+      return t('chat_stream_generation_error')
+    case 'usage_limit_exceeded':
+      return t('chat_stream_usage_limit_exceeded')
+    case 'chatgpt_plan_limit_exceeded':
+      return t('chat_stream_chatgpt_plan_limit_exceeded')
+    case 'weekly_usage_limit_exceeded':
+      return t('chat_stream_weekly_usage_limit_exceeded', {
+        resetTime: formatWeeklyUsageLimitResetTime(
+          nextWeeklyUsageLimitResetAt(new Date()),
+          useLocaleStore.getState().locale
+        ),
+      })
+    case 'save_result_unconfirmed':
+      return t('chat_stream_save_result_unconfirmed')
+    default:
+      return t('chat_stream_unexpected_error')
+  }
+}
 
 export function useChatStream(trackingThreadId?: string) {
   const client = useClient()
@@ -74,6 +102,41 @@ export function useChatStream(trackingThreadId?: string) {
         collectKnownReferenceLabels(previousMessages)
       )
       useChatStore.getState().setMessages(threadId, messages, data.current_leaf_sequence_id ?? null)
+    },
+    [client]
+  )
+
+  /** 接続が切れたあとに会話を取り直し、送った質問が保存されていれば、保存された会話を表示して true を返す */
+  const showSavedQuestion = useCallback(
+    async (threadId: string, question: string, signal: AbortSignal): Promise<boolean> => {
+      try {
+        const { data } = await client.GET('/v1/threads/{thread_id}', {
+          params: { path: { thread_id: threadId } },
+          signal,
+        })
+        if (!data) return false
+        const saved = data.messages.find(
+          (message) =>
+            message.role === 'user' && message.sequence_id === data.current_leaf_sequence_id
+        )
+        if (saved?.content !== question) return false
+        const shown = useChatStore.getState().threads.get(threadId)?.messages ?? []
+        if (shown.some((message) => message.sequenceId === saved.sequence_id)) return false
+        useChatStore
+          .getState()
+          .setMessages(
+            threadId,
+            restoreReferenceLabels(
+              data.messages.map(serverMessageToStore),
+              collectKnownReferenceLabels(shown)
+            ),
+            data.current_leaf_sequence_id ?? null
+          )
+        return true
+      } catch (err) {
+        console.error('接続が切れたあとの会話を取得できませんでした', err)
+        return false
+      }
     },
     [client]
   )
@@ -200,6 +263,9 @@ export function useChatStream(trackingThreadId?: string) {
                     ?.toolSteps.find((s) => s.toolCallId === event.toolCallId)
                   const written = step ? writtenArtifactOf(step) : null
                   if (written) platform[ARTIFACTS[written.artifact].changed]?.(written.id)
+                  if (step && (savedProjectIdOf(step) ?? projectProposalIdOf(step)) !== null) {
+                    platform.projectsChanged?.()
+                  }
                   store.setStreamingPhase(key, null)
                 } else if (event.type === 'text-start') {
                   if (pendingAssistantMessageId === null) {
@@ -222,23 +288,8 @@ export function useChatStream(trackingThreadId?: string) {
                   receivedError = true
                   // エラー時は text-start で追加された空の assistant メッセージを除去
                   store.removeLastEmptyAssistantMessage(key)
-                  const message =
-                    event.errorCode === 'generation_failed'
-                      ? t('chat_stream_generation_error')
-                      : event.errorCode === 'usage_limit_exceeded'
-                        ? t('chat_stream_usage_limit_exceeded')
-                        : event.errorCode === 'weekly_usage_limit_exceeded'
-                          ? t('chat_stream_weekly_usage_limit_exceeded', {
-                              resetTime: formatWeeklyUsageLimitResetTime(
-                                nextWeeklyUsageLimitResetAt(new Date()),
-                                useLocaleStore.getState().locale
-                              ),
-                            })
-                          : event.errorCode === 'save_result_unconfirmed'
-                            ? t('chat_stream_save_result_unconfirmed')
-                            : t('chat_stream_unexpected_error')
                   console.error(`[SSE error] code=${event.errorCode} text=${event.errorText}`)
-                  store.setThreadError(key, message)
+                  store.setThreadError(key, streamErrorMessage(event.errorCode))
                   if (event.errorCode === 'save_result_unconfirmed') {
                     store.setVersionStateIsStale(key, true)
                   }
@@ -299,25 +350,36 @@ export function useChatStream(trackingThreadId?: string) {
         } else {
           const message = err instanceof Error ? err.message : String(err)
           const store = useChatStore.getState()
-          if (!receivedSequenceMetadata && !saveResultIsKnownUnsaved) {
+          if (receivedSequenceMetadata || saveResultIsKnownUnsaved) {
+            store.setThreadError(currentKey, message)
+            shouldRollbackEdit = !receivedSequenceMetadata
+          } else if (
+            !(await showSavedQuestion(currentKey, body.message as string, controller.signal))
+          ) {
             store.setVersionStateIsStale(currentKey, true)
             store.setThreadError(currentKey, t('chat_stream_save_result_unconfirmed'))
-          } else {
-            store.setThreadError(currentKey, message)
+            shouldRollbackEdit = true
           }
-          shouldRollbackEdit = !receivedSequenceMetadata
         }
       } finally {
-        useChatStore.getState().discardStreamingTrace(currentKey)
+        useChatStore.getState().settleInterruptedTrace(currentKey)
         useChatStore.getState().setThreadStatus(currentKey, 'idle')
         abortRef.current = null
 
         // スレッド一覧をinvalidate
         await queryClient.invalidateQueries({ queryKey: ['get', '/v1/threads'] })
 
-        // サーバーに新 sequence が無いので枝を戻す。setMessages が error を消すため退避して再設定する
+        // サーバーが表示中とする枝も編集前のままなので、画面の枝を戻す。setMessages が error を消すため退避して再設定する
         if (editRollback && shouldRollbackEdit) {
-          const rollbackError = useChatStore.getState().threads.get(currentKey)?.error ?? null
+          const failed = useChatStore.getState().threads.get(currentKey)
+          // 戻すとツールの記録が画面から消えるので、済んだ変更があることを文で伝える
+          const savedChange = failed?.messages
+            .at(-1)
+            ?.traceSteps?.some((step) => step.type === 'tool_call' && isSavedChange(step))
+          const rollbackError =
+            failed?.error && savedChange
+              ? `${failed.error} ${t('chat_stream_changes_kept')}`
+              : (failed?.error ?? null)
           useChatStore
             .getState()
             .setMessages(currentKey, editRollback.messages, editRollback.currentLeafSequenceId)
@@ -327,7 +389,7 @@ export function useChatStream(trackingThreadId?: string) {
         }
       }
     },
-    [client, queryClient, platform]
+    [client, queryClient, platform, showSavedQuestion]
   )
 
   /** requestToken を即座に返し、SSE ストリーミングはバックグラウンドで実行する。 */

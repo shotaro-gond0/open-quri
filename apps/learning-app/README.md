@@ -85,6 +85,10 @@ flowchart TD
 | --- | --- | --- |
 | 出典のプレビュー（チャットの回答から教材を開く） | `pages`（`ChatPage`・`MaterialPage`） | `chat` の出典のプレビューに、`course` の `MaterialPreview` を差し込む |
 | サイドバーの名前の変更と変更履歴の未読 | `shells` | `navigation` の `<Sidebar />` に、`chat` の名前の変更と `changelog` の入口を渡す |
+| サイドバーのプロジェクトの一覧（デスクトップ版だけ） | `shells/desktop`（`DesktopShell`） | `navigation` の `<Sidebar />` に、`projects` の一覧と画面への遷移を渡す |
+| チャットのツールの記録からプロジェクトを開く・一覧を読み直す（デスクトップ版だけ） | `shells/desktop`（`useDesktopPlatform`） | `lib/platform` の操作として、`projects` の読み直しと画面への遷移を渡す |
+| チャットの中のプロジェクトの提案（デスクトップ版だけ） | `shells/desktop`（`useDesktopPlatform`） | `lib/platform` の部品として、`projects` の `<ProjectProposal />` を渡す |
+| プロジェクトの中でチャットを始める（デスクトップ版だけ） | `pages`（`ProjectPage`） | `projects` で会話を作り、`chat` で最初の質問を送る |
 
 ## Google Analytics
 
@@ -139,6 +143,8 @@ trackEvent('material_view', {
 | `quiz_start` | 理解度チェックを開始した時 |
 | `quiz_answer` | 理解度チェックで問に回答またはスキップした時 |
 | `quiz_submit` | 理解度チェックの回答をサーバーへ提出し成功した時 |
+| `note_create` | 教材閲覧ページで付箋を作成できた時（`material_type` は `pdf` または `notebook`、`has_page` は PDF のページを記録したか） |
+| `note_page_jump` | 付箋のページ表示を押して、ビューアがそのページへ移動できた時 |
 
 #### 自動付与される共通パラメータ
 
@@ -165,17 +171,30 @@ GA4 / BigQuery 側でのスレッド軸集計は `COALESCE(thread_id, thread_cor
 以下は絶対に GA4 へ送信しない。
 
 - 外部リンク URL
-- チャット本文・教材本文・理解度チェックの問題文・回答内容本文・正誤詳細
+- チャット本文・教材本文・付箋の本文・理解度チェックの問題文・回答内容本文・正誤詳細
 - 氏名・メールアドレス・学籍番号
 - Auth0 `sub` などのユーザー識別子
 
 ## Storybook
 
-UIコンポーネントのカタログ。デザインシステム（`docs/design-system/`）準拠のスタイルを視覚的に確認できる。
+UIコンポーネントと画面のカタログ。新しい UI は、原則としてここで見られるようにする。デザインシステム（`docs/design-system/`）準拠のスタイルを視覚的に確認できる。
 
 ```bash
 pnpm storybook   # http://localhost:6006
 ```
+
+デスクトップアプリの設定画面と準備画面は `Components/desktop-setup` にある。
+
+公開しているカタログ:
+
+| 対象 | URL | 更新 |
+|------|------|------|
+| main | https://matsuolab.github.io/open-quri/ | learning-app か依存するパッケージが main で変わるたび |
+| 画面に出るものを変えた PR（Draft を含む） | `https://matsuolab.github.io/open-quri/pr-<番号>/` | PR を更新するたび。マージするか閉じると削除（コンフリクトのある PR を閉じたときは、次の公開か毎晩の片付けで削除） |
+
+- PR の結果は、公開が終わると PR のコメントに出る。追加・更新したストーリーと、使っている部品が変わったコンポーネントへ直接リンクし、変えたのにどのストーリーにも出てこないコンポーネントを警告する。fork と dependabot の PR は公開しない
+- GitHub Pages の上限は 1 GB。達しているときは公開せず、プレビューのある PR をコメントに古い順で並べる
+- ビルドは [`storybook-build.yml`](../../.github/workflows/storybook-build.yml)、公開は [`storybook-pages.yml`](../../.github/workflows/storybook-pages.yml) が行う。公開は main の内容で動くので、公開の手順を変えた PR では、その変更はマージするまで効かない
 
 Storybook 10.3+ では MCP サーバーも同時に立ち上がる。エンドポイントは `http://localhost:6006/mcp`。
 

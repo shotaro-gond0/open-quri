@@ -5,6 +5,9 @@ on:
   pull_request:
     # draft では飛ばしたジョブを、ready にしたときに流す
     types: [opened, synchronize, reopened, ready_for_review]
+  # マージキューは、最新の main と合わせたコミットで ci-ok の結果が届くまでマージを待つ
+  merge_group:
+    types: [checks_requested]
   push:
     branches:
       - main
@@ -12,7 +15,7 @@ on:
   schedule:
     - cron: '17 18 * * *' # 03:17 JST
 
-# PR では古い実行を取り消す。main は run_id で分け、待っている実行も消さない
+# PR では古い実行を取り消す。main とマージキューは run_id で分け、待っている実行も消さない
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
@@ -20,9 +23,9 @@ concurrency:
 permissions:
   contents: read
 
-# Frontend と Backend は数分かかるので draft では呼ばない (main への push と定期実行では条件が真になる)
+# Frontend と Backend は数分かかるので draft では呼ばない (PR 以外のイベントでは条件が真になる)
 jobs:
-  # 変更されたファイルから流すジョブを決める。main への push と定期実行では、判定を使わずにすべてを流す
+  # 変更されたファイルから流すジョブを決める。PR 以外のイベントでは、判定を使わずにすべてを流す
   changes:
     name: Detect affected packages
     runs-on: ubuntu-latest
@@ -91,6 +94,12 @@ jobs:
               - '!apps/desktop/**/*.md'
               # 実物の Electron のテストが、教材の枠の文書を learning-app と同じ関数で組み立てる
               - 'apps/learning-app/src/features/html-artifacts/**'
+              # 準備画面と設定画面は、learning-app の部品から作る
+              - 'apps/learning-app/src/features/desktop-setup/**'
+              - 'apps/learning-app/src/main.desktop-setup.*'
+              - 'apps/learning-app/src/components/ui/**'
+              - 'apps/learning-app/src/theme.css'
+              - 'apps/learning-app/vite.desktop-setup.config.ts'
             ast-grep-rules:
               - *everything
               - 'packages/ast-grep-rules/**'
@@ -143,15 +152,15 @@ jobs:
                 - 'packages/chat-presentation-adapters/**'
               - *ruff-config
             apps/demo-api:
-              - &demo-api
-                - *chat-presentation-adapters
+              - *chat-presentation-adapters
+              - &py-models
                 - 'packages/contracts/py_models/**'
                 - 'packages/contracts/pyproject.toml'
-                - 'apps/demo-api/**'
+              - 'apps/demo-api/**'
               - *ruff-config
             apps/desktop/backend:
-              # local_api.py が demo-api を sys.path に足して、そのソースを直接 import している
-              - *demo-api
+              - *chat-presentation-adapters
+              - *py-models
               - 'apps/desktop/backend/**'
 
   frontend:
@@ -181,6 +190,15 @@ jobs:
     with:
       packages: ${{ needs.changes.outputs.python-packages }}
 
+  # Windows のランナーは数分かかるので、デスクトップ版の Electron かバックエンドが変わったときだけ流す
+  desktop-windows:
+    name: Desktop (Windows)
+    needs: changes
+    if: >-
+      ${{ !github.event.pull_request.draft && (needs.changes.outputs.desktop == 'true'
+      || contains(fromJSON(needs.changes.outputs.python-packages), 'apps/desktop/backend')) }}
+    uses: ./.github/workflows/desktop-windows.yml
+
   # ESLint と追加行の検査はリポジトリ全体に掛かるので、変更の判定を使わずに毎回呼ぶ
   lint:
     name: Lint
@@ -207,6 +225,7 @@ jobs:
       - changes
       - frontend
       - backend
+      - desktop-windows
       - uv-build-requires
       - lint
       - secret-scan

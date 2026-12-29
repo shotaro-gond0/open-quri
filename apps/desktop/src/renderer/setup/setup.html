@@ -7,42 +7,11 @@
       content="default-src 'none'; script-src 'self'; style-src 'self'"
     />
     <title>Quri</title>
-    <link rel="stylesheet" href="style.css" />
+    <!-- 中身は learning-app の src/features/desktop-setup。scripts/build-setup.mjs が、ここから読む 2 つのファイルを作る -->
+    <link rel="stylesheet" href="setup.css" />
+    <script defer src="setup.js"></script>
   </head>
   <body>
-    <main>
-      <h1>Quri デスクトップ（検証版）</h1>
-      <p class="lead">
-        講座と教材はクラウドの Quri（staging）から読み込み、AI への質問はあなたの ChatGPT のプランで、この PC で処理します。
-      </p>
-
-      <section>
-        <h2>1. Quri にログイン</h2>
-        <p id="quri-status">確認しています…</p>
-        <p id="quri-code" class="code" hidden></p>
-        <button id="quri-login" type="button" hidden>ブラウザで Quri にログイン</button>
-        <div id="quri-url-row" class="url-row" hidden>
-          <span id="quri-url" class="url"></span>
-          <button id="quri-copy" type="button" class="copy" title="URL をコピー" aria-label="URL をコピー">
-            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
-              <rect x="9" y="9" width="11" height="11" rx="2" />
-              <path d="M5 15V6a2 2 0 0 1 2-2h9" />
-            </svg>
-          </button>
-        </div>
-        <p class="note">ログイン情報は、キーチェーンの鍵で暗号化してこの Mac に保存されます。</p>
-      </section>
-
-      <section>
-        <h2>2. ChatGPT に接続</h2>
-        <p id="chatgpt-status">確認しています…</p>
-        <button id="chatgpt-login" type="button" hidden>ブラウザで ChatGPT にサインイン</button>
-        <p class="note">個人の Plus / Pro のアカウントで、「Quri Desktop (dev)」にプランの利用を許可してください。</p>
-      </section>
-
-      <button id="open-app" type="button" class="primary" disabled>Quri を開く</button>
-      <p id="error" class="error" role="alert"></p>
-    </main>
-    <script src="setup.js"></script>
+    <div id="root"></div>
   </body>
 </html>

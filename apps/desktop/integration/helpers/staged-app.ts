@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
 import { type ElectronApplication, type Page, _electron as electron } from "playwright-core";
 import { exitOnUncaught, hostPage, stubBackend } from "./pages";
 
@@ -15,10 +16,14 @@ export interface RunningApp {
   page: Page;
   /** ウィンドウ（枠も含む）のコンソールに出たもの。CSP や sandbox が止めたことはここに出る */
   consoleMessages: string[];
-  /** バックエンドの代わりのプログラムから、メインプロセスへ 1 行送らせる（バックエンドが検査を頼むのと同じ経路） */
-  sendFromBackend(message: object): void;
-  /** メインプロセスがバックエンドへ返した結果を、届いた順に並べたもの */
+  /** バックエンドの代わりのプログラムから、メインプロセスへ 1 行送らせる（バックエンドが検査を頼むのと同じ経路）。プログラムが読み取るまで待つ */
+  sendFromBackend(message: object): Promise<void>;
+  /** このあとの status の要求に、バックエンドの代わりのプログラムが返す答えを決める */
+  answerStatus(message: object): void;
+  /** メインプロセスがバックエンドへ返した結果と、AI への接続の要求を、届いた順に並べたもの */
   receivedByBackend(): unknown[];
+  /** true の間、バックエンドの代わりのプログラムは、要求を受け取るたびに落ちる */
+  crashBackendOnRequest(crash: boolean): void;
   close(): Promise<void>;
 }
 
@@ -102,10 +107,13 @@ export async function launchApp(): Promise<RunningApp> {
       page,
       consoleMessages,
       // 書きかけを読ませないよう、別の名前で書いてから名前を変える
-      sendFromBackend: (message) => {
+      sendFromBackend: async (message) => {
         fs.writeFileSync(path.join(backendDir, "to-main.tmp"), JSON.stringify(message));
         fs.renameSync(path.join(backendDir, "to-main.tmp"), path.join(backendDir, "to-main.json"));
+        while (fs.existsSync(path.join(backendDir, "to-main.json"))) await sleep(10);
       },
+      answerStatus: (message) =>
+        fs.writeFileSync(path.join(backendDir, "status.json"), JSON.stringify(message)),
       receivedByBackend: () => {
         const file = path.join(backendDir, "from-main.jsonl");
         if (!fs.existsSync(file)) return [];
@@ -114,6 +122,11 @@ export async function launchApp(): Promise<RunningApp> {
           .split("\n")
           .filter(Boolean)
           .map((line) => JSON.parse(line) as unknown);
+      },
+      crashBackendOnRequest: (crash) => {
+        const file = path.join(backendDir, "crash-on-request");
+        if (crash) fs.writeFileSync(file, "");
+        else fs.rmSync(file, { force: true });
       },
       close: () => dispose(launched, root),
     };
@@ -130,4 +143,27 @@ export async function openLearningApp(page: Page): Promise<void> {
     page.waitForURL("app://quri/"),
     page.evaluate(() => void window.desktop.openApp()),
   ]).catch(withLayout("app://quri/ へ移れませんでした"));
+}
+
+/** 設定画面が、いまウィンドウに重なって見えているか（閉じても画面は残り、隠れるだけ） */
+export function isSettingsShown({ app }: Pick<RunningApp, "app">): Promise<boolean> {
+  return app.evaluate(({ BrowserWindow, WebContentsView }) =>
+    BrowserWindow.getAllWindows().some((window) =>
+      window.contentView.children.some(
+        (view) =>
+          view instanceof WebContentsView && view.webContents.getURL().endsWith("#settings") && view.getVisible(),
+      ),
+    ),
+  );
+}
+
+/** 学習の画面の口（preload が app://quri に公開する）で設定画面を重ね、その画面を返す */
+export async function openSettings({ app, page }: RunningApp): Promise<Page> {
+  if (!page.url().startsWith("app:")) await openLearningApp(page);
+  const [settings] = await Promise.all([
+    app.waitForEvent("window"),
+    page.evaluate(() => void window.quriDesktop?.openSettings()),
+  ]);
+  await settings.waitForSelector("#ai:visible");
+  return settings;
 }

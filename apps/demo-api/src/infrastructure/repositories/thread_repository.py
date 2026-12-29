@@ -1,9 +1,13 @@
-"""SqliteThreadRepository - SQLite による ThreadRepository 実装"""
+"""会話とユーザー設定を chat.sqlite に保存する
+
+表は infrastructure/chat_db.py が作る。
+"""
 
 import asyncio
 import json
 import sqlite3
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 from threading import Lock
 from typing import Any, TypeVar, override
@@ -47,9 +51,7 @@ from quri_chat_core.domain.value_objects.user_id import UserId
 
 Result = TypeVar("Result")
 
-# ──────────────────────────────────────────────────────
-# Datetime helpers
-# ──────────────────────────────────────────────────────
+# 日時の変換
 
 
 def _now_str() -> str:
@@ -63,9 +65,7 @@ def _parse_dt(s: str) -> datetime:
     return dt
 
 
-# ──────────────────────────────────────────────────────
-# Scope JSON helpers
-# ──────────────────────────────────────────────────────
+# スコープと JSON の変換
 
 
 def _scope_to_json(scope: Scope | None) -> str | None:
@@ -93,9 +93,7 @@ def _json_to_scope(s: str | None) -> Scope | None:
     return None
 
 
-# ──────────────────────────────────────────────────────
-# Citations / References JSON helpers
-# ──────────────────────────────────────────────────────
+# 引用・参照と JSON の変換
 
 
 def _citations_to_json(citations: tuple[SourceDocument, ...]) -> str | None:
@@ -103,7 +101,7 @@ def _citations_to_json(citations: tuple[SourceDocument, ...]) -> str | None:
 
     安定したフィールドのみ永続化する: source_type, media_type, title, excerpt,
     material_id, page_number。document_type / source_uri は永続化せず、読み取り時は
-    SourceDocument のデフォルト（file / 空文字）に戻る（matsuolab/quri #683 と同方針）。
+    SourceDocument のデフォルト（file / 空文字）に戻る。
     """
     if not citations:
         return None
@@ -179,9 +177,7 @@ def _json_to_references(s: str | None) -> tuple[ContextReference, ...]:
     return tuple(refs)
 
 
-# ──────────────────────────────────────────────────────
-# Trace JSON helpers (matsuolab/quri の infra/repositories/thread_repository.py と同形式)
-# ──────────────────────────────────────────────────────
+# トレースと JSON の変換
 
 
 def _trace_to_json(trace: Trace | None) -> str | None:
@@ -239,16 +235,48 @@ def _json_to_trace(s: str | None, sequence_id: UUID) -> Trace | None:
     return Trace(id=TraceId(value=sequence_id), steps=tuple(steps))
 
 
-# ──────────────────────────────────────────────────────
-# Repository implementation
-# ──────────────────────────────────────────────────────
+# sequence の木の読み出し
+
+
+def _path_from_root(leaf: int, seq_by_internal: dict[int, sqlite3.Row]) -> list[int]:
+    """leaf から親をたどった内部 id を、root を先頭にして返す"""
+    path: list[int] = []
+    node: int | None = leaf
+    while node is not None and node in seq_by_internal:
+        path.append(node)
+        node = seq_by_internal[node]["parent_sequence_id"]
+    path.reverse()
+    return path
+
+
+def _to_sequence(
+    internal_id: int,
+    seq_by_internal: dict[int, sqlite3.Row],
+    messages_by_seq: dict[int, list[Message]],
+) -> Sequence:
+    row = seq_by_internal[internal_id]
+    external_id = UUID(row["external_id"])
+    parent_internal = row["parent_sequence_id"]
+    return Sequence(
+        id=SequenceId(value=external_id),
+        type=SequenceType.LEARNER_QUESTION,
+        messages=tuple(messages_by_seq.get(internal_id, [])),
+        trace=_json_to_trace(row["trace_steps"], external_id),
+        parent_sequence_id=(
+            SequenceId(value=UUID(seq_by_internal[parent_internal]["external_id"]))
+            if parent_internal is not None
+            else None
+        ),
+    )
+
+
+# リポジトリの実装
 
 
 class SqliteThreadRepository(ThreadRepository):
-    """ThreadRepository Protocol の SQLite 実装。
+    """ThreadRepository Protocol の SQLite 実装。会話と同じ接続とロックで、ユーザー設定も読み書きする。
 
-    単一ユーザー向けのため user_sub は受け取るが無視する。
-    TODO: マルチユーザー対応復帰時に user_sub チェーンを再実装する。
+    1 人の利用者の会話だけを持つ DB に使うため、user_sub は受け取るが使わない。
     """
 
     def __init__(self, conn: sqlite3.Connection):
@@ -262,9 +290,7 @@ class SqliteThreadRepository(ThreadRepository):
         with self._connection_lock:
             return operation(*args)
 
-    # ──────────────────────────────────────────────────────
-    # ThreadRepository Protocol メソッド (async → to_thread)
-    # ──────────────────────────────────────────────────────
+    # ThreadRepository のメソッド（同期の実装を別スレッドで動かす）
 
     @override
     async def create_thread(
@@ -298,6 +324,34 @@ class SqliteThreadRepository(ThreadRepository):
             messages,
             trace,
             parent,
+        )
+
+    async def add_answer(
+        self,
+        thread_external_id: ThreadId,
+        sequence_id: SequenceId,
+        answer: Message,
+        trace: Trace | None,
+    ) -> None:
+        """質問だけで作った sequence に、回答とトレースを 1 つのトランザクションで足す
+
+        Raises:
+            ThreadNotFoundError: sequence が存在しないか、当該スレッドに属さない場合
+        """
+        return await self._run(
+            self._add_answer_sync, thread_external_id.value, sequence_id.value, answer, trace
+        )
+
+    async def save_trace(
+        self, thread_external_id: ThreadId, sequence_id: SequenceId, trace: Trace | None
+    ) -> None:
+        """sequence のトレースを置き換える
+
+        Raises:
+            ThreadNotFoundError: sequence が存在しないか、当該スレッドに属さない場合
+        """
+        return await self._run(
+            self._save_trace_sync, thread_external_id.value, sequence_id.value, trace
         )
 
     @override
@@ -350,10 +404,6 @@ class SqliteThreadRepository(ThreadRepository):
     async def save_message(self, message: Message, user_sub: UserId) -> None:
         return await self._run(self._save_message_sync, message)
 
-    # ──────────────────────────────────────────────────────
-    # User settings (Protocol 外 — presentation から直接呼び出し)
-    # ──────────────────────────────────────────────────────
-
     async def get_display_locale(self) -> str:
         """display_locale を返す（デフォルト 'ja'）"""
         return await self._run(self._get_display_locale_sync)
@@ -361,9 +411,7 @@ class SqliteThreadRepository(ThreadRepository):
     async def set_display_locale(self, locale: str) -> None:
         return await self._run(self._set_display_locale_sync, locale)
 
-    # ──────────────────────────────────────────────────────
-    # Sync implementation
-    # ──────────────────────────────────────────────────────
+    # 同期の実装（_run が別スレッドで動かす）
 
     def _create_thread_sync(self, title: str, scope: Scope | None) -> Thread:
         now = _now_str()
@@ -416,50 +464,25 @@ class SqliteThreadRepository(ThreadRepository):
         ext_by_internal = {row["id"]: UUID(row["external_id"]) for row in seq_rows}
         messages_by_seq = self._messages_by_sequence(thread_internal_id)
 
-        last_message_at: datetime | None = None
-        for msgs in messages_by_seq.values():
-            for msg in msgs:
-                if last_message_at is None or msg.sent_at > last_message_at:
-                    last_message_at = msg.sent_at
-
-        def _trace(internal_id: int) -> Trace | None:
-            return _json_to_trace(
-                seq_by_internal[internal_id]["trace_steps"], ext_by_internal[internal_id]
-            )
-
-        path_internal: list[int] = []
-        node: int | None = current_leaf_internal
-        while node is not None and node in seq_by_internal:
-            path_internal.append(node)
-            node = seq_by_internal[node]["parent_sequence_id"]
-        path_internal.reverse()
+        last_message_at = max(
+            (msg.sent_at for msgs in messages_by_seq.values() for msg in msgs), default=None
+        )
 
         sibling_groups: dict[int | None, list[int]] = {}
         for row in seq_rows:
             sibling_groups.setdefault(row["parent_sequence_id"], []).append(row["id"])
 
-        path_sequences: list[Sequence] = []
-        for internal_id in path_internal:
-            parent_internal = seq_by_internal[internal_id]["parent_sequence_id"]
-            group = sibling_groups[parent_internal]
-            parent_external = (
-                ext_by_internal[parent_internal] if parent_internal is not None else None
-            )
-            path_sequences.append(
-                Sequence(
-                    id=SequenceId(value=ext_by_internal[internal_id]),
-                    type=SequenceType.LEARNER_QUESTION,
-                    messages=tuple(messages_by_seq.get(internal_id, [])),
-                    trace=_trace(internal_id),
-                    parent_sequence_id=(
-                        SequenceId(value=parent_external) if parent_external is not None else None
-                    ),
+        sequences: list[Sequence] = []
+        for internal_id in _path_from_root(current_leaf_internal, seq_by_internal):
+            group = sibling_groups[seq_by_internal[internal_id]["parent_sequence_id"]]
+            sequences.append(
+                replace(
+                    _to_sequence(internal_id, seq_by_internal, messages_by_seq),
                     sibling_index=group.index(internal_id),
                     sibling_count=len(group),
                     sibling_ids=tuple(SequenceId(value=ext_by_internal[g]) for g in group),
                 )
             )
-        sequences = tuple(path_sequences)
         current_leaf_external = ext_by_internal.get(current_leaf_internal)
 
         return Thread(
@@ -468,7 +491,7 @@ class SqliteThreadRepository(ThreadRepository):
             scope=_json_to_scope(thread_row["scope"]),
             started_at=_parse_dt(thread_row["created_at"]),
             last_message_at=last_message_at,
-            sequences=sequences,
+            sequences=tuple(sequences),
             current_leaf_sequence_id=(
                 SequenceId(value=current_leaf_external)
                 if current_leaf_external is not None
@@ -492,7 +515,6 @@ class SqliteThreadRepository(ThreadRepository):
             (thread_internal_id,),
         ).fetchall()
         seq_by_internal = {row["id"]: row for row in seq_rows}
-        ext_by_internal = {row["id"]: UUID(row["external_id"]) for row in seq_rows}
         internal_by_ext = {UUID(row["external_id"]): row["id"] for row in seq_rows}
 
         start_internal = internal_by_ext.get(sequence_id)
@@ -501,30 +523,9 @@ class SqliteThreadRepository(ThreadRepository):
 
         messages_by_seq = self._messages_by_sequence(thread_internal_id)
 
-        path_internal: list[int] = []
-        node: int | None = start_internal
-        while node is not None and node in seq_by_internal:
-            path_internal.append(node)
-            node = seq_by_internal[node]["parent_sequence_id"]
-        path_internal.reverse()  # root 先頭
-
         return tuple(
-            Sequence(
-                id=SequenceId(value=ext_by_internal[internal_id]),
-                type=SequenceType.LEARNER_QUESTION,
-                messages=tuple(messages_by_seq.get(internal_id, [])),
-                trace=_json_to_trace(
-                    seq_by_internal[internal_id]["trace_steps"], ext_by_internal[internal_id]
-                ),
-                parent_sequence_id=(
-                    SequenceId(
-                        value=ext_by_internal[seq_by_internal[internal_id]["parent_sequence_id"]]
-                    )
-                    if seq_by_internal[internal_id]["parent_sequence_id"] is not None
-                    else None
-                ),
-            )
-            for internal_id in path_internal
+            _to_sequence(internal_id, seq_by_internal, messages_by_seq)
+            for internal_id in _path_from_root(start_internal, seq_by_internal)
         )
 
     def _set_active_sequence_sync(self, thread_external_id: UUID, sequence_id: UUID) -> None:
@@ -656,37 +657,7 @@ class SqliteThreadRepository(ThreadRepository):
             seq_internal_id = seq_row["id"]
 
             # messages 挿入
-            saved_messages: list[Message] = []
-            for msg in messages:
-                # UUID(int=0) はマジック値 → 新規採番（Protocol 互換）
-                if msg.id.value == UUID(int=0):
-                    m_eid = str(uuid4())
-                else:
-                    m_eid = str(msg.id.value)
-                self._conn.execute(
-                    "INSERT INTO messages "
-                    "(external_id, sequence_id, role, content, citations, msg_references, sent_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        m_eid,
-                        seq_internal_id,
-                        msg.role.value,
-                        msg.content,
-                        _citations_to_json(msg.citations),
-                        _references_to_json(msg.references),
-                        msg.sent_at.isoformat(),
-                    ),
-                )
-                saved_messages.append(
-                    Message(
-                        id=MessageId(value=UUID(m_eid)),
-                        role=msg.role,
-                        content=msg.content,
-                        sent_at=msg.sent_at,
-                        references=msg.references,
-                        citations=msg.citations,
-                    )
-                )
+            saved_messages = [self._insert_message(seq_internal_id, msg) for msg in messages]
 
             # 表示中の枝の末端（current_leaf）を新 sequence へ進める。
             last_at = saved_messages[-1].sent_at.isoformat() if saved_messages else None
@@ -701,9 +672,7 @@ class SqliteThreadRepository(ThreadRepository):
                     (seq_internal_id, now, parent_internal_id),
                 )
 
-            # 兄弟（同じ親を持つ sequence）を同一トランザクション内で数え、read 経路と
-            # 同じ並び（created_at, id 昇順）で戻り値に載せる。ストリーム完了時にこれを
-            # SSE で配信し、クライアントが再取得なしでバージョン切替 UI を出せるようにする。
+            # 兄弟は読み出しと同じ順で数える（再取得なしで切替 UI を出すため）
             sibling_rows = self._conn.execute(
                 "SELECT id, external_id FROM sequences "
                 "WHERE thread_id = ? AND parent_sequence_id IS ? "
@@ -724,6 +693,70 @@ class SqliteThreadRepository(ThreadRepository):
             sibling_index=sibling_index,
             sibling_count=len(sibling_ids),
             sibling_ids=sibling_ids,
+        )
+
+    def _insert_message(self, sequence_internal_id: int, message: Message) -> Message:
+        # UUID(int=0) はマジック値 → 新規採番（Protocol 互換）
+        external_id = uuid4() if message.id.value == UUID(int=0) else message.id.value
+        self._conn.execute(
+            "INSERT INTO messages "
+            "(external_id, sequence_id, role, content, citations, msg_references, sent_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(external_id),
+                sequence_internal_id,
+                message.role.value,
+                message.content,
+                _citations_to_json(message.citations),
+                _references_to_json(message.references),
+                message.sent_at.isoformat(),
+            ),
+        )
+        return Message(
+            id=MessageId(value=external_id),
+            role=message.role,
+            content=message.content,
+            sent_at=message.sent_at,
+            references=message.references,
+            citations=message.citations,
+        )
+
+    def _add_answer_sync(
+        self, thread_external_id: UUID, sequence_id: UUID, answer: Message, trace: Trace | None
+    ) -> None:
+        with self._conn:  # BEGIN / COMMIT / ROLLBACK
+            sequence_internal_id, thread_internal_id = self._find_sequence(
+                thread_external_id, sequence_id
+            )
+            self._insert_message(sequence_internal_id, answer)
+            self._update_trace(sequence_internal_id, trace)
+            self._conn.execute(
+                "UPDATE threads SET updated_at = ? WHERE id = ?",
+                (answer.sent_at.isoformat(), thread_internal_id),
+            )
+
+    def _save_trace_sync(
+        self, thread_external_id: UUID, sequence_id: UUID, trace: Trace | None
+    ) -> None:
+        with self._conn:  # BEGIN / COMMIT / ROLLBACK
+            sequence_internal_id, _ = self._find_sequence(thread_external_id, sequence_id)
+            self._update_trace(sequence_internal_id, trace)
+
+    def _find_sequence(self, thread_external_id: UUID, sequence_id: UUID) -> tuple[int, int]:
+        """sequence とそのスレッドの内部 id を返す"""
+        row = self._conn.execute(
+            "SELECT s.id, s.thread_id FROM sequences s JOIN threads t ON s.thread_id = t.id "
+            "WHERE s.external_id = ? AND t.external_id = ?",
+            (str(sequence_id), str(thread_external_id)),
+        ).fetchone()
+        if row is None:
+            raise ThreadNotFoundError(ThreadId(value=thread_external_id))
+        return row["id"], row["thread_id"]
+
+    def _update_trace(self, sequence_internal_id: int, trace: Trace | None) -> None:
+        self._conn.execute(
+            "UPDATE sequences SET trace_steps = ?, updated_at = ? WHERE id = ?",
+            (_trace_to_json(trace), _now_str(), sequence_internal_id),
         )
 
     def _external_id_of_sequence(self, internal_id: int | None) -> UUID | None:
@@ -822,9 +855,8 @@ class SqliteThreadRepository(ThreadRepository):
         return row["display_locale"] if row else "ja"
 
     def _set_display_locale_sync(self, locale: str) -> None:
-        now = _now_str()
         self._conn.execute(
             "UPDATE user_settings SET display_locale = ?, updated_at = ? WHERE id = 1",
-            (locale, now),
+            (locale, _now_str()),
         )
         self._conn.commit()

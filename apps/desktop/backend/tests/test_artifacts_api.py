@@ -4,9 +4,11 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic_ai.models import Model
 
 from quri_desktop_backend.artifacts import HTML, MARKDOWN, SLIDES, ArtifactKind, ArtifactRepository
 from quri_desktop_backend.local_api import create_local_api
+from quri_desktop_backend.local_files.folders import LocalFolders
 
 SOURCES = {
     SLIDES: "---\nmarp: true\n---\n\n## 表紙\n",
@@ -22,6 +24,14 @@ async def _cloud_get(_path: str) -> None:
     return None
 
 
+async def _no_model() -> Model:
+    raise AssertionError("教材を読む API は AI を使わない")
+
+
+async def _ignore_failure(_model: Model, _error: Exception) -> None:
+    return None
+
+
 async def _check(_source: str) -> dict:
     return {}
 
@@ -30,7 +40,13 @@ async def _check(_source: str) -> dict:
 def client(tmp_path: Path) -> TestClient:
     return TestClient(
         create_local_api(
-            data_dir=tmp_path, cloud_get=_cloud_get, slide_check=_check, html_check=_check
+            data_dir=tmp_path,
+            current_model=_no_model,
+            on_answer_failure=_ignore_failure,
+            cloud_get=_cloud_get,
+            slide_check=_check,
+            html_check=_check,
+            local_folders=LocalFolders(tmp_path / "local-folders.json"),
         )
     )
 
