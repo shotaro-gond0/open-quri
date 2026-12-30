@@ -93,22 +93,6 @@ def _text_turn(*texts: str) -> list[dict[str, Any]]:
     ]
 
 
-def _basis_turn(ref: str) -> list[dict[str, Any]]:
-    args = f'{{"answer_type": "grounded", "used_source_refs": ["{ref}"]}}'
-    tool = {"toolUseId": "basis-1", "name": "record_answer_basis"}
-    return [
-        {"messageStart": {"role": "assistant"}},
-        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "<thinking>根拠"}}},
-        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "を記録</thinking>\n"}}},
-        {"contentBlockStop": {"contentBlockIndex": 0}},
-        {"contentBlockStart": {"contentBlockIndex": 1, "start": {"toolUse": tool}}},
-        {"contentBlockDelta": {"contentBlockIndex": 1, "delta": {"toolUse": {"input": args}}}},
-        {"contentBlockStop": {"contentBlockIndex": 1}},
-        {"messageStop": {"stopReason": "tool_use"}},
-        {"metadata": {"usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}}},
-    ]
-
-
 class _FakeEventStream:
     def __init__(self, events: list[dict[str, Any]]):
         self._events = events
@@ -157,6 +141,8 @@ async def post_chat(index_conn: sqlite3.Connection, tmp_path: Path) -> AsyncIter
             answer_agent_model_name="amazon.nova-lite-v1:0",
             chat_db_path=str(tmp_path / "chat.sqlite"),
             materials_dir=str(tmp_path / "materials"),
+            # .env で有効にしていても、開発者の手元のトレースに書き込まない
+            quri_trace=False,
         )
         app = create_app(settings, index_conn=index_conn, llm_provider=provider)
         body: dict[str, Any] = {"request_token": _REQUEST_TOKEN}
@@ -182,10 +168,7 @@ class TestBedrockChat:
         self, post_chat: Any
     ) -> None:
         provider = _FakeBedrockProvider(
-            [
-                _basis_turn("S1"),
-                _text_turn("<thinking>", "考え", "</thinking>", "\n答え", "です。"),
-            ],
+            [_text_turn("<thinking>", "考え", "</thinking>", "\n答え", "です[", "S1]。")],
             FakeEmbedder(),
         )
 
@@ -201,7 +184,7 @@ class TestBedrockChat:
         results = [str(c) for m in first for c in m["content"] if "toolResult" in c]
         assert len(results) == 2
         assert all("最も単純なニューラルネットワーク" in r for r in results)
-        # 思考の文は出さず、検索した教材を出典に示す
+        # 思考の文は出さず、本文の参照番号から出典を示す
         assert _answer(events) == "答えです。"
         assert "thinking" not in str(events)
         assert "NN 講義ノート" in str([e for e in events if "source" in e["type"]])

@@ -300,6 +300,8 @@ API キーの代わりに、AWS の認証情報を使います。使うモデル
 Nova は、指示しても教材を検索せずに答えたり、思考の文を本文に書いたりします。そのため Bedrock のときだけ、
 モデルを呼ぶ前に質問の文で必ず `keyword_search` と `vector_search` を動かし、行の先頭から始まる
 `<thinking>` の文を回答から取り除きます（[`bedrock_chat.py`](src/infrastructure/bedrock_chat.py)）。
+根拠は、`record_answer_basis` で申告させる代わりに、本文に参照番号（`[S1]` など）を書かせ、それを読み取って
+引用にします。参照番号は画面に出しません。トレースの `answer` には、番号が付いたままの回答が残ります。
 
 ## Gemini（無料枠）で動かす
 

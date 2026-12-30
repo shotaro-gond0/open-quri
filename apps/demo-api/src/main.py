@@ -148,6 +148,8 @@ def create_app(
             tool_factories=[keyword_factory, vector_factory],
             usage_limits=DEFAULT_USAGE_LIMITS,
             trace_sink=trace_log.receive if trace_log is not None else None,
+            # Nova は根拠を申告するツールを呼ばずに答えることがあるので、本文の参照番号から引用を作る
+            inline_source_refs=settings.llm_provider == "bedrock",
         )
 
     # アプリケーション層の構築

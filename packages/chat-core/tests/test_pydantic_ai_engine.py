@@ -56,6 +56,7 @@ from quri_chat_core.infrastructure.pydantic_ai_engine import (
     _CITATION_MARKER_START,
     _USER_VISIBLE_TOOLS,
     PydanticAIChatEngine,
+    _SourceMarkerFilter,
     record_answer_basis,
 )
 from tests.conftest import make_scripted_chat_model
@@ -142,6 +143,7 @@ def _make_engine(
     engine._extra_instructions = None
     engine._capabilities = ()
     engine._trace_sink = None
+    engine._inline_source_refs = False
     return engine
 
 
@@ -170,6 +172,7 @@ def _make_scripted_engine(
     engine._extra_instructions = None
     engine._capabilities = ()
     engine._trace_sink = None
+    engine._inline_source_refs = False
     return engine
 
 
@@ -1487,3 +1490,73 @@ class TestFigureKindsEnabled:
         events = [e async for e in engine.stream_response("質問", (), resolved_scope=None)]
 
         assert "".join(e.content for e in events if isinstance(e, TextDelta)) == "答えです。"
+
+
+class TestSourceMarkerFilter:
+    @pytest.mark.parametrize("size", [1, 4, 1000])
+    @pytest.mark.parametrize(
+        ("text", "shown", "refs"),
+        [
+            ("温度を下げる[S1]。次に挽き目[S2][S1]。", "温度を下げる。次に挽き目。", ["S1", "S2"]),
+            ("a [S1, S3] b", "a b", ["S1", "S3"]),
+            ("出典【quri:source:S2】", "出典", ["S2"]),
+            ("[ノート](quri:source:S4)", "[ノート]", ["S4"]),
+            ("保存先は Amazon S3 (S3) です", "保存先は Amazon S3 (S3) です", []),
+            ("配列 a[0] と [リンク](https://example.com) と [", None, []),
+        ],
+    )
+    def test_参照番号を取り除いて集める(
+        self, text: str, shown: str | None, refs: list[str], size: int
+    ) -> None:
+        marker_filter = _SourceMarkerFilter()
+
+        output = "".join(marker_filter.feed(text[i : i + size]) for i in range(0, len(text), size))
+
+        assert output + marker_filter.finish() == (text if shown is None else shown)
+        assert marker_filter.refs == refs
+
+
+class TestInlineSourceRefs:
+    async def _answer(self, text: str) -> tuple[str, list[SourceDocument], str, set[str]]:
+        prompts: list[str] = []
+        tool_names: set[str] = set()
+
+        async def stream(
+            messages: list[ModelMessage], info: AgentInfo
+        ) -> AsyncIterator[str | dict[int, DeltaToolCall]]:
+            prompts.append(info.instructions or "")
+            tool_names.update(tool.name for tool in info.function_tools)
+            if not any(isinstance(p, ToolReturnPart) for m in messages for p in m.parts):
+                yield {0: DeltaToolCall(name="keyword_search", json_args='{"query": "q"}')}
+                return
+            for char in text:
+                yield char
+
+        engine = PydanticAIChatEngine(
+            model=FunctionModel(stream_function=stream),
+            tool_factories=_make_tool_factories([_make_block()], ["keyword_search"]),
+            inline_source_refs=True,
+        )
+        events = [e async for e in engine.stream_response("質問", ())]
+        return (
+            "".join(e.content for e in events if isinstance(e, TextDelta)),
+            [e for e in events if isinstance(e, SourceDocument)],
+            prompts[0],
+            tool_names,
+        )
+
+    async def test_本文の参照番号を引用にし_画面には出さない(self) -> None:
+        text, sources, prompt, tool_names = await self._answer("教材に基づく回答です[S1]。")
+
+        assert text == "教材に基づく回答です。"
+        assert [s.title for s in sources] == ["第1章"]
+        assert tool_names == {"keyword_search"}
+        assert _ANSWER_BASIS_TOOL_NAME not in prompt
+        assert "[S1]" in prompt
+
+    @pytest.mark.parametrize("text", ["番号のない回答です。", "検索で返っていない番号です[S9]。"])
+    async def test_根拠を確かめられない回答には引用を付けない(self, text: str) -> None:
+        shown, sources, _, _ = await self._answer(text)
+
+        assert shown == text.replace("[S9]", "")
+        assert sources == []
