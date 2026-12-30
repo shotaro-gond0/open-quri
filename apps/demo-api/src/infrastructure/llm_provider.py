@@ -4,7 +4,7 @@
 受講生が Google AI Studio の無料枠のキーだけで demo-api を動かせるようにするためのもの。
 """
 
-from typing import Protocol
+from typing import Any, Protocol, cast
 
 import boto3
 from botocore.exceptions import BotoCoreError
@@ -19,6 +19,7 @@ from quri_chat_core.infrastructure.agent_factory import create_openai_model
 from quri_chat_core.infrastructure.config import OpenAICredentials, build_async_openai_client
 
 from src.config import AgentSettings, BedrockEmbeddingName
+from src.infrastructure.bedrock_chat import SearchFirstModel, ThinkingFilteredClient
 from src.infrastructure.bedrock_embeddings import NovaEmbedder, TitanEmbedder
 from src.infrastructure.embeddings import Embedder, GeminiEmbedder, OpenAIEmbedder
 
@@ -69,8 +70,9 @@ class BedrockLlmProvider:
         self._embedding = embedding
 
     def create_chat_model(self, model_name: str) -> Model:
-        return BedrockConverseModel(
-            model_name, provider=BedrockProvider(bedrock_client=self._client)
+        client = cast(Any, ThinkingFilteredClient(self._client))
+        return SearchFirstModel(
+            BedrockConverseModel(model_name, provider=BedrockProvider(bedrock_client=client))
         )
 
     def create_embedder(self) -> Embedder:

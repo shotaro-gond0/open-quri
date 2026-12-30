@@ -297,6 +297,10 @@ API キーの代わりに、AWS の認証情報を使います。使うモデル
 索引のすべての本文を Bedrock に送るので、費用がかかります。元の索引は変わりません。
 ログインの期限が切れていると、サーバは起動時に案内を出して止まります。
 
+Nova は、指示しても教材を検索せずに答えたり、思考の文を本文に書いたりします。そのため Bedrock のときだけ、
+モデルを呼ぶ前に質問の文で必ず `keyword_search` と `vector_search` を動かし、行の先頭から始まる
+`<thinking>` の文を回答から取り除きます（[`bedrock_chat.py`](src/infrastructure/bedrock_chat.py)）。
+
 ## Gemini（無料枠）で動かす
 
 OpenAI のキーがなくても、Google AI Studio の無料枠の Gemini API キーだけで動かせます。

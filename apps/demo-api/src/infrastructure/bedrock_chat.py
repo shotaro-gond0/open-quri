@@ -1,0 +1,249 @@
+"""Bedrock の Nova でチャットに答えるための、モデルの調整
+
+Nova は、指示しても教材を検索せずに答えたり、思考の文（<thinking>〜</thinking>）を本文に書いたりする。
+指示に頼らず、次の 2 つをプログラムで行う。OpenAI と Gemini の動きは変えない。
+
+- 質問を受けたら、モデルを呼ぶ前に、質問の文で教材を検索する（SearchFirstModel）
+- 本文から思考の文を取り除く（ThinkingFilteredClient）
+"""
+
+import re
+import unicodedata
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+from uuid import uuid4
+
+from pydantic_ai import RunContext
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponseStreamEvent,
+    ToolCallPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import ModelRequestParameters, StreamedResponse
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings
+
+# 漢字、カタカナ、英数字の、それぞれ 2 文字以上のまとまり
+_KEYWORD = re.compile(r"[一-龥々]{2,}|[ァ-ヴー]{2,}|[A-Za-z0-9][A-Za-z0-9.+#_-]+")
+
+
+def extract_keywords(question: str) -> str:
+    """質問の文から、キーワード検索に渡す語を取り出して空白で区切る。
+
+    キーワード検索は空白で語を区切るので、日本語の文をそのまま渡すと、文全体が 1 語になって見つからない。
+    """
+    words = _KEYWORD.findall(unicodedata.normalize("NFKC", question))
+    return " ".join(dict.fromkeys(words))
+
+
+@dataclass
+class _SearchCalls(StreamedResponse):
+    """モデルの代わりに、教材の検索を求める応答"""
+
+    calls: list[ToolCallPart]
+    name: str
+    system: str
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
+        for call in self.calls:
+            yield self._parts_manager.handle_part(vendor_part_id=call.tool_call_id, part=call)
+
+    async def close_stream(self) -> None:
+        """閉じる接続はない"""
+
+    @property
+    def model_name(self) -> str:
+        return self.name
+
+    @property
+    def provider_name(self) -> str:
+        return self.system
+
+    @property
+    def provider_url(self) -> None:
+        return None
+
+    @property
+    def timestamp(self) -> datetime:
+        return self.created_at
+
+
+class SearchFirstModel(WrapperModel):
+    """質問への最初の応答を、教材の検索の呼び出しに置き換える。
+
+    検索そのものはモデルが選んだときと同じ経路で動くので、画面の表示、出典、記録、失敗の扱いも同じになる。
+    検索の結果を見たモデルは、足りなければ自分で検索を重ねられる。
+    """
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[StreamedResponse]:
+        calls = _search_calls(messages, model_request_parameters)
+        if calls:
+            yield _SearchCalls(
+                model_request_parameters=model_request_parameters,
+                calls=calls,
+                name=self.model_name,
+                system=self.system,
+            )
+            return
+        async with super().request_stream(
+            messages, model_settings, model_request_parameters, run_context
+        ) as response:
+            yield response
+
+
+def _search_calls(
+    messages: list[ModelMessage], parameters: ModelRequestParameters
+) -> list[ToolCallPart]:
+    """最後のメッセージが質問なら、使える検索ツールの呼び出しを返す"""
+    question = _latest_question(messages)
+    if question is None:
+        return []
+    queries = {"keyword_search": extract_keywords(question), "vector_search": question.strip()}
+    available = {tool.name for tool in parameters.function_tools}
+    return [
+        ToolCallPart(name, {"query": query}, tool_call_id=f"search-{uuid4().hex}")
+        for name, query in queries.items()
+        if query and name in available
+    ]
+
+
+def _latest_question(messages: list[ModelMessage]) -> str | None:
+    if not messages or not isinstance(messages[-1], ModelRequest):
+        return None
+    for part in messages[-1].parts:
+        if isinstance(part, UserPromptPart) and isinstance(part.content, str):
+            return part.content
+    return None
+
+
+_THINKING_START = "<thinking>"
+_THINKING_END = "</thinking>"
+_CODE_FENCE = "```"
+
+
+class ThinkingTextFilter:
+    """行の先頭から始まる思考の文を、文字が流れてくる順に取り除く。
+
+    文の途中やコードの例の中の <thinking> は、プロンプトの書き方の説明などで本文に書かれたものとして残す。
+    閉じられなかった思考の文は、画面に出さずに捨てる。
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._at_line_head = True
+        self._thinking = False
+        self._in_code = False
+        # 思考の文を取り除いた直後は、その後ろの空白と改行も取り除く
+        self._skip_blank = False
+        self._has_answer = False
+
+    def feed(self, text: str) -> str:
+        self._pending += text
+        output: list[str] = []
+        while self._pending:
+            if self._thinking:
+                _, end, rest = self._pending.partition(_THINKING_END)
+                if not end:
+                    break
+                self._pending = rest
+                self._thinking = False
+                self._skip_blank = True
+            elif self._at_line_head:
+                head = self._pending.lstrip()
+                if not self._in_code and head.startswith(_THINKING_START):
+                    if self._has_answer:
+                        output.append(self._take_blank(head))
+                    self._pending = head[len(_THINKING_START) :]
+                    self._thinking = True
+                    continue
+                if _CODE_FENCE.startswith(head) or (
+                    not self._in_code and _THINKING_START.startswith(head)
+                ):
+                    break  # 続きが届くまで、本文かどうか分からない
+                if head.startswith(_CODE_FENCE):
+                    self._in_code = not self._in_code
+                output.append(self._take_blank(head))
+                self._at_line_head = False
+                self._has_answer = True
+            else:
+                line, newline, rest = self._pending.partition("\n")
+                output.append(line + newline)
+                self._pending = rest
+                self._at_line_head = bool(newline)
+        return "".join(output)
+
+    def finish(self) -> str:
+        """文字の流れの終わりに、判断を待っていた文字を返す"""
+        if self._thinking:
+            return ""
+        head = self._pending.lstrip()
+        return self._take_blank(head) + head
+
+    def _take_blank(self, head: str) -> str:
+        """行の先頭の空白と改行を取り出す。思考の文の直後なら捨てる"""
+        blank = "" if self._skip_blank else self._pending[: len(self._pending) - len(head)]
+        self._pending = head
+        self._skip_blank = False
+        return blank
+
+
+class _ThinkingFilteredStream:
+    """converse_stream の event stream から、思考の文を取り除く"""
+
+    def __init__(self, stream: Any):
+        self._stream = stream
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def __iter__(self) -> Iterator[dict[str, Any]]:
+        return self._events(self._stream)
+
+    @staticmethod
+    def _events(stream: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        filters: dict[int, ThinkingTextFilter] = {}
+        for event in stream:
+            block = event.get("contentBlockDelta")
+            if block is not None and "text" in block["delta"]:
+                index = block["contentBlockIndex"]
+                text = filters.setdefault(index, ThinkingTextFilter()).feed(block["delta"]["text"])
+                if text:
+                    yield _text_delta(index, text)
+                continue
+            stop = event.get("contentBlockStop")
+            if stop is not None and (text_filter := filters.pop(stop["contentBlockIndex"], None)):
+                rest = text_filter.finish()
+                if rest:
+                    yield _text_delta(stop["contentBlockIndex"], rest)
+            yield event
+
+
+def _text_delta(index: int, text: str) -> dict[str, Any]:
+    return {"contentBlockDelta": {"contentBlockIndex": index, "delta": {"text": text}}}
+
+
+class ThinkingFilteredClient:
+    """converse_stream の本文から思考の文を取り除く bedrock-runtime のクライアント。ほかはそのまま渡す"""
+
+    def __init__(self, client: Any):
+        self._client = client
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    def converse_stream(self, **params: Any) -> dict[str, Any]:
+        response = self._client.converse_stream(**params)
+        return {**response, "stream": _ThinkingFilteredStream(response["stream"])}
