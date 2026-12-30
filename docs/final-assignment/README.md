@@ -6,14 +6,16 @@
 
 | 文書 | 内容 |
 | --- | --- |
-| [requirements.md](requirements.md) | 要件と、その解釈 |
+| [requirements.md](requirements.md) | 作るものと、その理由 |
 | [ideas.md](ideas.md) | アイデアと企画の検討 |
 | [decisions.md](decisions.md) | 決めたことと理由 |
+| [evaluation.md](evaluation.md) | 改善の目標と、効果の測り方 |
+| [schedule.md](schedule.md) | 作る範囲と日程 |
 
 ## 書くときの決まり
 
 このレポジトリは公開されています。
 
-- 発注書、課題文、講座資料の原文やその一部のコピーは載せず、自分の言葉で書きます。
+- 発注書、課題文、講座資料の原文も要約も載せません。要約は `*.local.md` という名前で手元にだけ置き、コミットしません。
 - AI との会話はそのまま貼らず、要点をまとめます。
 - 個人名、メールアドレス、API キーなどの秘密情報は書きません。
