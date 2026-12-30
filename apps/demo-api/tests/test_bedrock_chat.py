@@ -14,7 +14,11 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from src.config import AgentSettings
-from src.infrastructure.bedrock_chat import ThinkingTextFilter, extract_keywords
+from src.infrastructure.bedrock_chat import (
+    ABOUT_QURI_INSTRUCTIONS,
+    ThinkingTextFilter,
+    extract_keywords,
+)
 from src.infrastructure.embeddings import Embedder
 from src.infrastructure.llm_provider import BedrockLlmProvider
 from src.main import create_app
@@ -197,6 +201,14 @@ class TestBedrockChat:
         first = provider.requests[0]["messages"]
         names = [c["toolUse"]["name"] for m in first for c in m["content"] if "toolUse" in c]
         assert names == ["vector_search"]
+
+    async def test_Quri_自身についての質問に答えるための説明を渡す(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([_text_turn("Quri です。")], FakeEmbedder())
+
+        await post_chat(provider, "あなたは誰ですか")
+
+        system = "".join(block.get("text", "") for block in provider.requests[0]["system"])
+        assert ABOUT_QURI_INSTRUCTIONS in system
 
     async def test_検索に失敗したらエラーをモデルに伝える(self, post_chat: Any) -> None:
         provider = _FakeBedrockProvider([_text_turn("参照できません。")], _FailingEmbedder())

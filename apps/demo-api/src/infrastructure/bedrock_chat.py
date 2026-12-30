@@ -5,6 +5,8 @@ Nova は、指示しても教材を検索せずに答えたり、思考の文（
 
 - 質問を受けたら、モデルを呼ぶ前に、質問の文で教材を検索する（SearchFirstModel）
 - 本文から思考の文を取り除く（ThinkingFilteredClient）
+
+Quri 自身についての質問に答えるための説明（ABOUT_QURI_INSTRUCTIONS）も、ここに置く。
 """
 
 import re
@@ -27,6 +29,19 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
+
+# Quri 自身についての質問は、教材を検索しても答えが見つからないことがある。実際にある機能だけを書く
+ABOUT_QURI_INSTRUCTIONS = (
+    "About yourself: you are the AI chat of Quri（キューリ）, a learning support app for a course. "
+    "What you can do: students type a question in the chat; you search the course materials, "
+    "answer based on them, and the app shows the materials you used as sources below the answer. "
+    "Students can limit a question to a whole course or to one lecture, and can ask follow-up "
+    "questions in the same conversation.\n"
+    "When the student asks about you or about how to use this app (e.g. who you are, what you can "
+    "do, how to use this), answer from this description, briefly and in the student's language. "
+    "In that case, do not say that the course materials do not confirm it, and do not claim any "
+    "feature that is not described here."
+)
 
 # 漢字、カタカナ、英数字の、それぞれ 2 文字以上のまとまり
 _KEYWORD = re.compile(r"[一-龥々]{2,}|[ァ-ヴー]{2,}|[A-Za-z0-9][A-Za-z0-9.+#_-]+")

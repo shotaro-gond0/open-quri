@@ -228,6 +228,15 @@ _INLINE_SOURCE_RULES = (
     "appear in the search results, and only the ones that directly support the statement. Do not "
     "write a reference after general-knowledge statements. The app turns these references into a "
     "list of sources shown below the answer, so do not append a list of sources yourself.\n"
+    "Search runs on every message, so the results may be unrelated to it. Sharing a word or a "
+    "broad topic with the message is not enough to make a result relevant.\n"
+    "- If the message is not a question (a greeting, thanks, or a request to shorten or rephrase "
+    "your previous answer), ignore the search results, write no references, and simply respond to "
+    "the message using the conversation so far.\n"
+    "- If it is a question and no search result contains its answer, begin the answer by saying "
+    "that the course materials do not confirm it (in Japanese: 「教材では確かめられませんでした。」), "
+    "and write no references to results that are only loosely related.\n"
+    "- If the search results do contain the answer, answer from them and do not say this.\n"
 )
 _ANSWER_RULES = (
     "You are an educational assistant. Answer students' questions carefully.\n"

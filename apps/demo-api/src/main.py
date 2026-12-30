@@ -17,6 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from src.application.chat import ChatUseCase
 from src.config import AgentSettings, LlmProviderName, configured_top_k
+from src.infrastructure.bedrock_chat import ABOUT_QURI_INSTRUCTIONS
 from src.infrastructure.catalog_query_service import CatalogQueryService
 from src.infrastructure.chat_db import init_chat_db
 from src.infrastructure.index_db import connect_index, ensure_index_embedding_model
@@ -150,6 +151,9 @@ def create_app(
             trace_sink=trace_log.receive if trace_log is not None else None,
             # Nova は根拠を申告するツールを呼ばずに答えることがあるので、本文の参照番号から引用を作る
             inline_source_refs=settings.llm_provider == "bedrock",
+            extra_instructions=(
+                ABOUT_QURI_INSTRUCTIONS if settings.llm_provider == "bedrock" else None
+            ),
         )
 
     # アプリケーション層の構築
