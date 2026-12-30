@@ -34,6 +34,9 @@ apps/demo-api/data/
 *.local.json
 pnpm-workspace.local.yaml
 
+# Local-only notes (never publish)
+*.local.md
+
 # IDE
 .vscode/
 .idea/
