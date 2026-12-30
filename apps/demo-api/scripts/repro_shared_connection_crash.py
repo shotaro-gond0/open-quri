@@ -126,7 +126,9 @@ def main() -> int:
     parser.add_argument("--unlocked", action="store_true", help="run_locked を無効にする")
     parser.add_argument("--attempts", type=int, default=10, help="子プロセスの実行回数")
     parser.add_argument("--rounds", type=int, default=200, help="1 回の実行での検索ラウンド数")
-    parser.add_argument("--threads", type=int, default=4, help="1 ラウンドの並列数（検索 2 種 × N）")
+    parser.add_argument(
+        "--threads", type=int, default=4, help="1 ラウンドの並列数（検索 2 種 × N）"
+    )
     parser.add_argument("--blocks", type=int, default=300, help="合成データのブロック数")
     parser.add_argument("--worker", action="store_true", help="（内部用）負荷をかける子プロセス")
     args = parser.parse_args()

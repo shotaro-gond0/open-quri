@@ -146,8 +146,15 @@ def start_server(
     }
     process = subprocess.Popen(
         [
-            "uv", "run", "uvicorn", "src.main:create_app", "--factory",
-            "--host", "127.0.0.1", "--port", str(port),
+            "uv",
+            "run",
+            "uvicorn",
+            "src.main:create_app",
+            "--factory",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
         ],
         cwd=APP_DIR,
         env=env,
@@ -165,7 +172,7 @@ def wait_until_healthy(base_url: str, process: subprocess.Popen | None, timeout:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if process is not None and process.poll() is not None:
-            raise RuntimeError("サーバが起動に失敗しました（終了コード %s）" % process.returncode)
+            raise RuntimeError(f"サーバが起動に失敗しました（終了コード {process.returncode}）")
         if http_get_ok(f"{base_url}/health"):
             return
         time.sleep(0.5)
@@ -193,7 +200,7 @@ def ask(base_url: str, question: str, course_slug: str | None, timeout: float) -
                 line = raw.decode("utf-8").rstrip("\n")
                 if not line.startswith("data:"):
                     continue
-                payload = line[len("data:"):].strip()
+                payload = line[len("data:") :].strip()
                 if payload == "[DONE]":
                     finished = True
                     break
@@ -207,7 +214,9 @@ def ask(base_url: str, question: str, course_slug: str | None, timeout: float) -
     except (urllib.error.URLError, OSError, TimeoutError) as error:
         result.errors.append(f"接続エラー: {error}")
     if not finished and not result.errors:
-        result.errors.append("ストリームが [DONE] の前に途切れました（サーバが落ちた可能性があります）")
+        result.errors.append(
+            "ストリームが [DONE] の前に途切れました（サーバが落ちた可能性があります）"
+        )
     result.elapsed_s = time.monotonic() - started
     return result
 
@@ -303,12 +312,20 @@ def render_markdown(
 ) -> str:
     lines = [f"# Q{question.number}. {question.text}", ""]
     lines += [
-        "## 判定", "",
-        "| 判定（○・△・×） | 一言メモ |", "|---|---|", "| | |", "",
-        "## 期待される答え", "",
-        question.expected or "（未記載）", "",
-        f"根拠資料: {question.sources or '（未記載）'}", "",
-        "## RAGの回答", "",
+        "## 判定",
+        "",
+        "| 判定（○・△・×） | 一言メモ |",
+        "|---|---|",
+        "| | |",
+        "",
+        "## 期待される答え",
+        "",
+        question.expected or "（未記載）",
+        "",
+        f"根拠資料: {question.sources or '（未記載）'}",
+        "",
+        "## RAGの回答",
+        "",
     ]
     lines.append(result.answer.strip() or "（回答なし）")
     lines.append("")
@@ -327,14 +344,22 @@ def render_markdown(
         for number, block_id in enumerate(reference_ids, start=1):
             block = blocks.get(block_id)
             if block is None:
-                lines += [f"### {number}. （索引に見つかりません）", "", f"- ブロックID: {block_id}", ""]
+                lines += [
+                    f"### {number}. （索引に見つかりません）",
+                    "",
+                    f"- ブロックID: {block_id}",
+                    "",
+                ]
                 continue
             page = f" p.{block['page']}" if block["page"] is not None else ""
             lines += [
-                f"### {number}. {block['title']}{page}", "",
+                f"### {number}. {block['title']}{page}",
+                "",
                 f"- ファイル: {block['file_name']}",
-                f"- ブロックID: {block_id}", "",
-                _fence(block["content"]), "",
+                f"- ブロックID: {block_id}",
+                "",
+                _fence(block["content"]),
+                "",
             ]
     elif result.sources:
         lines.append("（traces.jsonl が無いため、SSE の引用情報のみ）")
@@ -362,7 +387,8 @@ def render_markdown(
             lines.append("")
         lines += ["### 回答の根拠申告", "", _json_block(record.get("answer_basis")), ""]
         lines += [
-            "### 使用バージョン・消費", "",
+            "### 使用バージョン・消費",
+            "",
             _json_block(
                 {
                     "versions": record.get("versions"),
@@ -385,15 +411,16 @@ def render_markdown(
     return "\n".join(lines)
 
 
-def render_index(
-    run_dir: Path, rows: list[tuple[Question, ChatResult, int | None]], meta: dict
-) -> str:
+def render_index(rows: list[tuple[Question, ChatResult, int | None]], meta: dict) -> str:
     lines = [
-        "# RAG評価 実行結果", "",
+        "# RAG評価 実行結果",
+        "",
         f"- 実行日時: {meta['started']}",
         f"- 接続先: {meta['base_url']}",
-        f"- 質問ファイル: {meta['questions']}", "",
-        "| # | 質問 | 回答の先頭 | 所要(秒) | 判定 |", "|---|---|---|---|---|",
+        f"- 質問ファイル: {meta['questions']}",
+        "",
+        "| # | 質問 | 回答の先頭 | 所要(秒) | 判定 |",
+        "|---|---|---|---|---|",
     ]
     for question, result, _ in rows:
         head = " ".join(result.answer.split())[:60].replace("|", "\\|")
@@ -410,7 +437,9 @@ def main() -> int:
     parser.add_argument("--questions", type=Path, default=DEFAULT_QUESTIONS, help="質問の Markdown")
     parser.add_argument("--only", type=int, nargs="+", help="実行する質問番号（省略で全問）")
     parser.add_argument("--out-dir", type=Path, help="出力先（既定: data/eval_runs/<日時>）")
-    parser.add_argument("--base-url", help="起動済みサーバの URL。省略するとこのスクリプトが起動する")
+    parser.add_argument(
+        "--base-url", help="起動済みサーバの URL。省略するとこのスクリプトが起動する"
+    )
     parser.add_argument("--port", type=int, default=8011, help="自分で起動するときのポート")
     parser.add_argument("--trace-file", type=Path, help="--base-url 使用時の traces.jsonl の場所")
     parser.add_argument("--index-db", type=Path, default=DEFAULT_INDEX_DB, help="教材索引の場所")
@@ -460,7 +489,9 @@ def main() -> int:
                 )
                 # 失敗した試行では trace は出ないことが多いので、長くは待たない
                 wait = 1 if result.errors else args.trace_wait
-                console_text = console.wait_for_block(block_index, timeout=wait) if console else None
+                console_text = (
+                    console.wait_for_block(block_index, timeout=wait) if console else None
+                )
                 records, offset = read_trace_records(trace_file, offset)
                 if not result.errors or attempt > args.retries:
                     break
@@ -509,7 +540,7 @@ def main() -> int:
         "base_url": base_url,
         "questions": str(args.questions),
     }
-    (run_dir / "index.md").write_text(render_index(run_dir, rows, meta), encoding="utf-8")
+    (run_dir / "index.md").write_text(render_index(rows, meta), encoding="utf-8")
     print(f"出力先: {run_dir}")
     return 0
 
