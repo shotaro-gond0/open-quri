@@ -11,6 +11,7 @@
 | [decisions.md](decisions.md) | 決めたことと理由 |
 | [evaluation.md](evaluation.md) | 改善の目標と、効果の測り方 |
 | [schedule.md](schedule.md) | 作る範囲と日程 |
+| [progress.md](progress.md) | 今の進捗、次にすること、作業履歴 |
 | [development.md](development.md) | ブランチ、PR、CI など、開発の進め方 |
 
 ## 書くときの決まり
