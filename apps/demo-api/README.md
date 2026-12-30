@@ -15,6 +15,7 @@ RAG チャットを、単体で動く形で提供します。
   - OpenAI API キー（`LLM_PROVIDER=openai`。既定）
   - Gemini API キー（`LLM_PROVIDER=gemini`。[Google AI Studio](https://aistudio.google.com/apikey) の無料枠でよい。
     [Gemini（無料枠）で動かす](#gemini無料枠で動かす)を参照）
+  - AWS の認証情報（`LLM_PROVIDER=bedrock`。[Amazon Bedrock で動かす](#amazon-bedrock-で動かす)を参照）
 
 ## セットアップ
 
@@ -29,9 +30,12 @@ uv sync --all-extras
 
 ```bash
 # .env または環境変数で設定
-LLM_PROVIDER=openai                    # 既定値（openai か gemini。チャット応答とクエリ埋め込みの提供元）
+LLM_PROVIDER=openai                    # 既定値（openai、gemini、bedrock のどれか。チャット応答とクエリ埋め込みの提供元）
 OPENAI_API_KEY=sk-...                  # LLM_PROVIDER=openai のとき必須
 GEMINI_API_KEY=...                     # LLM_PROVIDER=gemini のとき必須
+AWS_PROFILE=...                        # LLM_PROVIDER=bedrock のとき。空なら AWS の既定の順で認証情報を探す
+AWS_REGION=us-east-1                   # 既定値（LLM_PROVIDER=bedrock のとき）
+BEDROCK_EMBEDDING=titan                # 既定値（titan か nova。LLM_PROVIDER=bedrock のときの埋め込みモデル）
 ANSWER_AGENT_MODEL_NAME=gpt-5.6-luna   # 必須（LLM_PROVIDER のモデル名。Gemini なら例: gemini-3.5-flash-lite）
 INDEX_DB_PATH=data/index.sqlite        # 既定値
 CHAT_DB_PATH=data/chat.sqlite          # 既定値（gitignore 済み・使い捨て）
@@ -256,6 +260,8 @@ LLM_PROVIDER=gemini GEMINI_API_KEY=... uv run python scripts/build_index.py \
 |---|---|---|
 | `openai`（既定） | `ANSWER_AGENT_MODEL_NAME` の OpenAI モデル | `text-embedding-3-large`（3072 次元） |
 | `gemini` | `ANSWER_AGENT_MODEL_NAME` の Gemini モデル | `gemini-embedding-001`（768 次元） |
+| `bedrock`（`BEDROCK_EMBEDDING=titan`） | `ANSWER_AGENT_MODEL_NAME` の Bedrock モデル | `amazon.titan-embed-text-v2:0`（1024 次元） |
+| `bedrock`（`BEDROCK_EMBEDDING=nova`） | `ANSWER_AGENT_MODEL_NAME` の Bedrock モデル | `amazon.nova-2-multimodal-embeddings-v1:0`（1024 次元） |
 
 違う場合は、次のようなエラーで起動に失敗します。索引を作ったときと同じ `LLM_PROVIDER` で起動するか、
 いまの `LLM_PROVIDER` で `build_index.py` を実行して索引を作り直してください。
@@ -265,6 +271,31 @@ LLM_PROVIDER=gemini GEMINI_API_KEY=... uv run python scripts/build_index.py \
   索引を作ったモデル: text-embedding-3-large（3072 次元）
   検索に使うモデル:   gemini-embedding-001（768 次元）
 ```
+
+## Amazon Bedrock で動かす
+
+API キーの代わりに、AWS の認証情報を使います。使うモデルを呼び出せる権限が必要です。
+
+1. `aws sso login --profile <プロファイル名>` などでログインする
+2. `apps/demo-api/.env` に次を書く
+
+   ```bash
+   LLM_PROVIDER=bedrock
+   AWS_PROFILE=<プロファイル名>
+   ANSWER_AGENT_MODEL_NAME=amazon.nova-lite-v1:0
+   ```
+
+3. 索引の埋め込みを Bedrock のモデルで作り直す。教材ファイルがなくても、索引に入っている本文から作れる
+
+   ```bash
+   uv run python scripts/reembed_index.py \
+     --source data/index.sqlite --output data/index.titan.sqlite
+   ```
+
+4. `.env` の `INDEX_DB_PATH` を、作った索引にして起動する
+
+索引のすべての本文を Bedrock に送るので、費用がかかります。元の索引は変わりません。
+ログインの期限が切れていると、サーバは起動時に案内を出して止まります。
 
 ## Gemini（無料枠）で動かす
 

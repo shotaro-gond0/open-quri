@@ -15,7 +15,10 @@ KEYWORD_SEARCH_TOP_K = 5
 VECTOR_SEARCH_TOP_K = 15
 
 # チャット応答と質問の埋め込みに使う API の提供元。索引を作るときにも同じ値を使う
-LlmProviderName = Literal["openai", "gemini"]
+LlmProviderName = Literal["openai", "gemini", "bedrock"]
+
+# LLM_PROVIDER=bedrock のときの埋め込みモデル（Titan Text Embeddings V2 / Nova Multimodal Embeddings）
+BedrockEmbeddingName = Literal["titan", "nova"]
 
 
 def configured_top_k(name: str) -> int:
@@ -36,6 +39,10 @@ class AgentSettings(BaseSettings):
     llm_provider: LlmProviderName = "openai"
     openai_api_key: str = ""
     gemini_api_key: str = ""
+    # Bedrock は API キーではなく AWS の認証情報を使う。プロファイルが空なら AWS の既定の順で探す
+    aws_profile: str = ""
+    aws_region: str = "us-east-1"
+    bedrock_embedding: BedrockEmbeddingName = "titan"
     answer_agent_model_name: str = ""
     index_db_path: str = "data/index.sqlite"
     chat_db_path: str = "data/chat.sqlite"
@@ -53,12 +60,15 @@ class AgentSettings(BaseSettings):
 
         Raises:
             RuntimeError: そのキーが未設定の場合（設定方法を案内する）
+            ValueError: API キーを使わない提供元（bedrock）の場合
         """
         match self.llm_provider:
             case "openai":
                 api_key, env_name, placeholder = self.openai_api_key, "OPENAI_API_KEY", "openai"
             case "gemini":
                 api_key, env_name, placeholder = self.gemini_api_key, "GEMINI_API_KEY", "gemini"
+            case "bedrock":
+                raise ValueError("LLM_PROVIDER=bedrock は API キーを使いません")
         if not api_key:
             raise RuntimeError(
                 f"{env_name} が設定されていません（LLM_PROVIDER={self.llm_provider}）。\n"

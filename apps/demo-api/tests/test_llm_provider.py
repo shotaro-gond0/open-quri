@@ -1,11 +1,15 @@
 """LLM_PROVIDER ごとのチャットモデルと埋め込みの組み立てのテスト"""
 
+import boto3
+import pytest
+from pydantic_ai.models.bedrock import BedrockConverseModel
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
 
 from src.config import AgentSettings
+from src.infrastructure.bedrock_embeddings import NovaEmbedder, TitanEmbedder
 from src.infrastructure.embeddings import GeminiEmbedder, OpenAIEmbedder
-from src.infrastructure.llm_provider import create_llm_provider
+from src.infrastructure.llm_provider import BedrockLlmProvider, create_llm_provider
 
 
 class TestCreateLlmProvider:
@@ -30,3 +34,32 @@ class TestCreateLlmProvider:
         assert isinstance(model, GoogleModel)
         assert model.model_name == "gemini-3.5-flash-lite"
         assert isinstance(provider.create_embedder(), GeminiEmbedder)
+
+
+def _fake_session() -> boto3.Session:
+    return boto3.Session(
+        aws_access_key_id="fake", aws_secret_access_key="fake", region_name="us-east-1"
+    )
+
+
+class TestBedrockLlmProvider:
+    def test_Converse_APIのチャットモデルを使う(self) -> None:
+        provider = BedrockLlmProvider(_fake_session(), "titan")
+
+        model = provider.create_chat_model("amazon.nova-lite-v1:0")
+
+        assert isinstance(model, BedrockConverseModel)
+        assert model.model_name == "amazon.nova-lite-v1:0"
+
+    def test_設定に応じて埋め込みモデルを選ぶ(self) -> None:
+        titan = BedrockLlmProvider(_fake_session(), "titan").create_embedder()
+        nova = BedrockLlmProvider(_fake_session(), "nova").create_embedder()
+
+        assert isinstance(titan, TitanEmbedder)
+        assert isinstance(nova, NovaEmbedder)
+
+    def test_AWSのプロファイルがなければ設定方法を案内する(self) -> None:
+        settings = AgentSettings(llm_provider="bedrock", aws_profile="no-such-profile-for-test")
+
+        with pytest.raises(RuntimeError, match="aws sso login"):
+            create_llm_provider(settings)

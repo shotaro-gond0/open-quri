@@ -59,6 +59,7 @@ Quri が何を、誰から守り、何は守らないかを書きます。脆弱
 |---|---|---|
 | デスクトップ版（ChatGPT のプラン） | 持ち主のプランと、ChatGPT のデータの設定 | [OpenAI: モデルの改善への利用](https://help.openai.com/en/articles/5722486-how-your-data-is-used-to-improve-model-performance)。ほかのアプリからプランを使ったときの扱いは、ここに明記されていない |
 | デスクトップ版と `apps/demo-api`（OpenAI の API キー） | API の契約と、組織の設定 | [OpenAI: API のデータの扱い](https://developers.openai.com/api/docs/guides/your-data) |
+| `apps/demo-api`（Amazon Bedrock） | AWS の契約と、アカウントの設定 | [Amazon Bedrock: データ保護](https://docs.aws.amazon.com/bedrock/latest/userguide/data-protection.html) |
 | `apps/demo-api`（Gemini の API キー） | 無料枠か有料か。無料枠では、機密情報や個人情報を送らないよう Google が求めている | [Gemini API の規約](https://ai.google.dev/gemini-api/terms) |
 
 デスクトップ版は、準備画面と設定画面の「AIに送られるもの」（`apps/learning-app/src/features/desktop-setup/components/AiDataNote.tsx`）で、次のことを説明します。何がどこへ送られるか、記録と学習への利用がプランと設定で変わること、機密情報を入れてよいかは使う人が判断すること。設定の場所や手順はプロバイダーの都合で変わるので、アプリには書かず、公式の説明へリンクします。送るものや送り先を変えるときは、この説明も合わせます。
