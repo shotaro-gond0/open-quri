@@ -2,7 +2,8 @@
 
 Nova は、教材に答えがなくても、そう伝えるよう指示しただけでは、関係の薄い教材を根拠のように示して答える。
 そこで、答えの有無だけを別に尋ね、どの聞き方でも「ない」となったときは、モデルに答えさせずに決まった文を返す。
-答えがある質問を断らないことを優先し、応答を読み取れない場合や、見分けに失敗した場合は「ある」とみなす。
+答えがある質問を断らないことを優先し、応答を読み取れない場合は「ある」とみなす。
+見分けの呼び出しに失敗した場合は、確かめられていない内容を答えさせないよう、待って質問し直すことを案内する。
 """
 
 import asyncio
@@ -15,6 +16,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from pydantic_ai import RunContext
+from pydantic_ai.exceptions import (
+    ModelConnectionError,
+    ModelRateLimitError,
+    ModelServerError,
+    ModelUnavailableError,
+)
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -74,8 +81,20 @@ _NOT_CONFIRMED_EN = (
     "I searched them but did not find a passage that answers your question. "
     "Rephrasing the question may help."
 )
+_TRY_LATER_JA = "ただいま確認できません。少し待ってから、もう一度質問してください。"
+_TRY_LATER_EN = "I cannot check the course materials right now. Please wait a moment and ask again."
 _SOURCE_START = re.compile(r"^(?=\[quri:source:S\d+\]$)", re.MULTILINE)
 _JAPANESE = re.compile(r"[ぁ-んァ-ヴ一-龥]")
+
+# 待てば直る見込みがある失敗。認証や設定の誤りは含めず、そのままエラーとして伝える
+_TEMPORARY_ERRORS = (
+    ModelRateLimitError,
+    ModelUnavailableError,
+    ModelServerError,
+    ModelConnectionError,
+)
+# 一時的な失敗の後、やり直すまでに待つ秒数。この数だけやり直す
+RETRY_WAIT_SECONDS = (1.0, 2.0)
 
 _CHECK_SETTINGS = ModelSettings(temperature=0, max_tokens=400)
 
@@ -112,11 +131,11 @@ class AnswerabilityCheckedModel(WrapperModel):
         run_context: RunContext[Any] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
         searched = _searched_question(messages)
-        if searched is not None and await self._lacks_answer(searched, run_context):
-            text = _NOT_CONFIRMED_JA if _JAPANESE.search(searched.question) else _NOT_CONFIRMED_EN
+        reply = await self._fixed_reply(searched, run_context) if searched is not None else None
+        if reply is not None:
             yield PreparedResponse(
                 model_request_parameters=model_request_parameters,
-                parts=[TextPart(text)],
+                parts=[TextPart(reply)],
                 name=self.model_name,
                 system=self.system,
             )
@@ -126,6 +145,19 @@ class AnswerabilityCheckedModel(WrapperModel):
         ) as response:
             yield response
 
+    async def _fixed_reply(
+        self, searched: _SearchedQuestion, run_context: RunContext[Any] | None
+    ) -> str | None:
+        """モデルに答えさせずに返す文。答えさせてよければ None"""
+        japanese = _JAPANESE.search(searched.question) is not None
+        try:
+            if await self._lacks_answer(searched, run_context):
+                return _NOT_CONFIRMED_JA if japanese else _NOT_CONFIRMED_EN
+        except _TEMPORARY_ERRORS:
+            logger.exception("答えの有無を見分けられなかったので、待って質問し直すことを案内する")
+            return _TRY_LATER_JA if japanese else _TRY_LATER_EN
+        return None
+
     async def _lacks_answer(
         self, searched: _SearchedQuestion, run_context: RunContext[Any] | None
     ) -> bool:
@@ -133,21 +165,28 @@ class AnswerabilityCheckedModel(WrapperModel):
             f"<materials>\n{searched.materials}\n</materials>\n\n"
             f"<question>\n{searched.question}\n</question>"
         )
-        try:
-            is_material_question, has_answer, quote = await asyncio.gather(
-                self._ask(MATERIAL_QUESTION_INSTRUCTIONS, searched.question, run_context),
-                self._ask(HAS_ANSWER_INSTRUCTIONS, with_materials, run_context),
-                self._ask(QUOTE_ANSWER_INSTRUCTIONS, with_materials, run_context),
-            )
-        except Exception:
-            logger.exception("答えの有無を見分けられなかったので、モデルに答えさせる")
-            return False
+        is_material_question, has_answer, quote = await asyncio.gather(
+            self._ask(MATERIAL_QUESTION_INSTRUCTIONS, searched.question, run_context),
+            self._ask(HAS_ANSWER_INSTRUCTIONS, with_materials, run_context),
+            self._ask(QUOTE_ANSWER_INSTRUCTIONS, with_materials, run_context),
+        )
         verdicts = (not is_no(is_material_question), is_no(has_answer), lacks_quote(quote))
         # 質問や教材の文をログに残さないよう、判定だけを記録する
         logger.info("答えの有無の見分け: 教材への質問=%s, 答えなし=%s, 引用なし=%s", *verdicts)
         return all(verdicts)
 
     async def _ask(
+        self, instructions: str, content: str, run_context: RunContext[Any] | None
+    ) -> str:
+        for wait in RETRY_WAIT_SECONDS:
+            try:
+                return await self._ask_once(instructions, content, run_context)
+            except _TEMPORARY_ERRORS as e:
+                logger.warning("見分けの呼び出しに失敗: %s。%s 秒待つ", type(e).__name__, wait)
+                await asyncio.sleep(wait)
+        return await self._ask_once(instructions, content, run_context)
+
+    async def _ask_once(
         self, instructions: str, content: str, run_context: RunContext[Any] | None
     ) -> str:
         response = await self.wrapped.request(

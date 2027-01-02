@@ -13,6 +13,7 @@ from typing import Any
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from httpx import ASGITransport, AsyncClient
 from pydantic_ai import RunContext
 from pydantic_ai.messages import (
@@ -29,6 +30,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import RunUsage
 
 from src.config import AgentSettings
+from src.infrastructure import answerability
 from src.infrastructure.answerability import (
     HAS_ANSWER_INSTRUCTIONS,
     MATERIAL_QUESTION_INSTRUCTIONS,
@@ -136,29 +138,42 @@ class _FailingEmbedder(FakeEmbedder):
         raise RuntimeError("埋め込みの API が使えません")
 
 
-_HAS_ANSWER: dict[str, str | Exception] = {
+_Checks = dict[str, str | Exception | list[str | Exception]]
+
+_HAS_ANSWER: _Checks = {
     MATERIAL_QUESTION_INSTRUCTIONS: "YES",
     HAS_ANSWER_INSTRUCTIONS: "YES",
     QUOTE_ANSWER_INSTRUCTIONS: '{"asked": "定義", "quote": "本文", "answerable": true}',
 }
-_NO_ANSWER: dict[str, str | Exception] = {
+_NO_ANSWER: _Checks = {
     MATERIAL_QUESTION_INSTRUCTIONS: "YES",
     HAS_ANSWER_INSTRUCTIONS: "NO",
     QUOTE_ANSWER_INSTRUCTIONS: '{"asked": "定義", "quote": "", "answerable": false}',
 }
 
 
+def _bedrock_error(code: str, status: int) -> ClientError:
+    return ClientError(
+        {
+            "Error": {"Code": code, "Message": "失敗"},
+            "ResponseMetadata": {"HTTPStatusCode": status},
+        },  # type: ignore[arg-type]
+        "Converse",
+    )
+
+
 class _FakeBedrockProvider(BedrockLlmProvider):
     """Bedrock の呼び出しと埋め込みだけを差し替えた BedrockLlmProvider
 
     checks は、答えの有無を見分ける呼び出しへの応答。例外を渡すと、その呼び出しを失敗させる。
+    リストを渡すと、呼ばれるたびに前から順に使う。
     """
 
     def __init__(
         self,
         turns: list[list[dict[str, Any]]],
         embedder: Embedder,
-        checks: dict[str, str | Exception] | None = None,
+        checks: _Checks | None = None,
     ):
         session = boto3.Session(
             aws_access_key_id="fake", aws_secret_access_key="fake", region_name="us-east-1"
@@ -182,6 +197,8 @@ class _FakeBedrockProvider(BedrockLlmProvider):
     def _converse(self, **params: Any) -> dict[str, Any]:
         self.check_requests.append(params)
         reply = self._checks[params["system"][0]["text"]]
+        if isinstance(reply, list):
+            reply = reply.pop(0)
         if isinstance(reply, Exception):
             raise reply
         return {
@@ -347,12 +364,11 @@ class TestAnswerability:
             {QUOTE_ANSWER_INSTRUCTIONS: '{"quote": "本文", "answerable": true}'},
             {QUOTE_ANSWER_INSTRUCTIONS: "読み取れない応答"},
             {MATERIAL_QUESTION_INSTRUCTIONS: "NO"},
-            {HAS_ANSWER_INSTRUCTIONS: RuntimeError("見分けの呼び出しに失敗")},
         ],
-        ids=["片方がある", "引用がある", "読み取れない", "教材への質問ではない", "失敗した"],
+        ids=["片方がある", "引用がある", "読み取れない", "教材への質問ではない"],
     )
     async def test_答えがないと言い切れなければモデルに答えさせる(
-        self, post_chat: Any, check: dict[str, str | Exception]
+        self, post_chat: Any, check: _Checks
     ) -> None:
         provider = _FakeBedrockProvider(
             [_text_turn("答えです。")], FakeEmbedder(), _NO_ANSWER | check
@@ -416,3 +432,71 @@ class TestAnswerability:
 
         assert usage.input_tokens > 0
         assert usage.output_tokens >= 3
+
+
+class TestAnswerabilityFailure:
+    """見分けに失敗したときは、確かめられていない内容をモデルに答えさせない"""
+
+    @pytest.fixture(autouse=True)
+    def no_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(answerability, "RETRY_WAIT_SECONDS", (0, 0))
+
+    @pytest.mark.parametrize(
+        ("code", "status"),
+        [
+            ("ThrottlingException", 429),
+            ("ServiceUnavailableException", 503),
+            ("InternalServerException", 500),
+        ],
+    )
+    async def test_一時的な失敗は_2_回までやり直し成功すれば見分けを続ける(
+        self, post_chat: Any, code: str, status: int
+    ) -> None:
+        error = _bedrock_error(code, status)
+        checks = _NO_ANSWER | {HAS_ANSWER_INSTRUCTIONS: [error, error, "NO"]}
+        provider = _FakeBedrockProvider([], FakeEmbedder(), checks)
+
+        events = await post_chat(provider, "パーセプトロンの特許は誰が持っていますか")
+
+        assert _answer(events).startswith("入力された内容は、教材で答えが確認できる質問では")
+        assert len(provider.check_requests) == 5
+
+    @pytest.mark.parametrize(
+        ("question", "expected"),
+        [
+            (
+                "パーセプトロンとは何ですか",
+                "ただいま確認できません。少し待ってから、もう一度質問してください。",
+            ),
+            (
+                "What is a perceptron?",
+                "I cannot check the course materials right now. "
+                "Please wait a moment and ask again.",
+            ),
+        ],
+    )
+    async def test_やり直しても失敗したら答えさせず待つよう案内する(
+        self, post_chat: Any, question: str, expected: str
+    ) -> None:
+        checks: _Checks = {HAS_ANSWER_INSTRUCTIONS: _bedrock_error("ThrottlingException", 429)}
+        provider = _FakeBedrockProvider([], FakeEmbedder(), checks)
+
+        events = await post_chat(provider, question)
+
+        assert _answer(events) == expected
+        assert provider.requests == []
+        assert [e for e in events if "source" in e["type"]] == []
+        sent = [r["system"][0]["text"] for r in provider.check_requests]
+        assert sent.count(HAS_ANSWER_INSTRUCTIONS) == 3
+
+    async def test_待っても直らない失敗はやり直さずエラーとして伝える(self, post_chat: Any) -> None:
+        checks: _Checks = {HAS_ANSWER_INSTRUCTIONS: _bedrock_error("AccessDeniedException", 403)}
+        provider = _FakeBedrockProvider([], FakeEmbedder(), checks)
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか")
+
+        assert _answer(events) == ""
+        assert provider.requests == []
+        assert events[-1] == {"type": "finish", "reason": "error"}
+        sent = [r["system"][0]["text"] for r in provider.check_requests]
+        assert sent.count(HAS_ANSWER_INSTRUCTIONS) == 1
