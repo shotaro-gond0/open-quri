@@ -240,6 +240,26 @@ _INLINE_SOURCE_RULES = (
     "and write no references to results that are only loosely related.\n"
     "- If the search results do contain the answer, answer from them and do not say this.\n"
 )
+_GENERAL_KNOWLEDGE_RULES = (
+    "If no relevant information is found in course materials, say so clearly, then you may "
+    "answer using general knowledge when the question can be answered safely. In that case, "
+    "make clear in the response that the answer is a general-knowledge supplement and not "
+    "based on the course materials.\n"
+    "If only partial or indirect evidence exists in the materials, hedge your answer "
+    "and separate the material-grounded part from the general-knowledge supplement.\n"
+)
+# 一般知識で補わせる代わりに、教材を根拠に答えさせるときの指示
+_MATERIALS_ONLY_RULES = (
+    "The core of your answer must come from the search results. Do not answer a question from "
+    "your own knowledge, not even with a note that it is general knowledge.\n"
+    "If the search results answer only part of the question, answer that part, and say explicitly "
+    "that the other part is not written in the course materials (in Japanese: "
+    "「〜については、教材に書かれていません。」). Never fill the missing part with a guess, and never "
+    "present something as written in the materials when it is not.\n"
+    "Only after the grounded answer, you may add one short supplement from your own knowledge if "
+    "it helps. Start it with 「モデルの推論: 」 (in English: 'Model inference: ') and write no "
+    "reference in it.\n"
+)
 _ANSWER_RULES = (
     "You are an educational assistant. Answer students' questions carefully.\n"
     "If a learning context (course/lecture) is specified, answer within that scope "
@@ -247,12 +267,7 @@ _ANSWER_RULES = (
     "When the keyword_search or vector_search tool is available, always use it before answering "
     "to reference relevant course material.\n"
     "Make sure to check all the available reference documents and include relevant answer statement from them."
-    "If no relevant information is found in course materials, say so clearly, then you may "
-    "answer using general knowledge when the question can be answered safely. In that case, "
-    "make clear in the response that the answer is a general-knowledge supplement and not "
-    "based on the course materials.\n"
-    "If only partial or indirect evidence exists in the materials, hedge your answer "
-    "and separate the material-grounded part from the general-knowledge supplement.\n"
+    f"{_GENERAL_KNOWLEDGE_RULES}"
     "If the student asks whether they themselves will meet the course's completion or passing "
     "requirements, do not give any estimate, even a tentative one; say that Quri cannot "
     "determine it and ask them to check the course guide or other official course information. "
@@ -366,6 +381,7 @@ class PydanticAIChatEngine:
         figure_kinds_enabled: bool = False,
         trace_sink: TraceSink | None = None,
         inline_source_refs: bool = False,
+        materials_only: bool = False,
     ):
         """
         Args:
@@ -380,6 +396,7 @@ class PydanticAIChatEngine:
                 None なら記録を組み立てない
             inline_source_refs: 根拠をツールで申告させる代わりに、本文に参照番号（[S1] など）を書かせ、
                 それを読み取って引用にする。参照番号は画面に出さない
+            materials_only: 一般知識だけで答えることを許さず、教材を根拠に答えさせる
         """
         self._model = model
         self._tool_factories = tool_factories
@@ -391,6 +408,7 @@ class PydanticAIChatEngine:
         self._capabilities = tuple(capabilities)
         self._trace_sink = trace_sink
         self._inline_source_refs = inline_source_refs
+        self._materials_only = materials_only
         self._run_limits = usage_limits or DEFAULT_USAGE_LIMITS
         if figures_enabled or figure_kinds_enabled:
             load_limits = FigureLoadLimits(self._run_limits)
@@ -424,6 +442,8 @@ class PydanticAIChatEngine:
         )
         if self._inline_source_refs:
             instructions = instructions.replace(_BASIS_TOOL_RULES, _INLINE_SOURCE_RULES)
+        if self._materials_only:
+            instructions = instructions.replace(_GENERAL_KNOWLEDGE_RULES, _MATERIALS_ONLY_RULES)
         if self._extra_instructions:
             instructions = f"{instructions}\n\n{self._extra_instructions}"
 

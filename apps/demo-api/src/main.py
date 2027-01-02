@@ -151,6 +151,7 @@ def create_app(
             trace_sink=trace_log.receive if trace_log is not None else None,
             # Nova は根拠を申告するツールを呼ばずに答えることがあるので、本文の参照番号から引用を作る
             inline_source_refs=settings.llm_provider == "bedrock",
+            materials_only=settings.llm_provider == "bedrock",
             extra_instructions=(
                 ABOUT_QURI_INSTRUCTIONS if settings.llm_provider == "bedrock" else None
             ),

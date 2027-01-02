@@ -4,6 +4,7 @@ Nova は、教材に答えがなくても、そう伝えるよう指示しただ
 そこで、答えの有無だけを別に尋ね、どの聞き方でも「ない」となったときは、モデルに答えさせずに決まった文を返す。
 答えがある質問を断らないことを優先し、応答を読み取れない場合は「ある」とみなす。
 見分けの呼び出しに失敗した場合は、確かめられていない内容を答えさせないよう、待って質問し直すことを案内する。
+モデルに答えさせるときは、見分けの結果に合わせて、検索結果の直後に答え方を書き添える（answer_reminder）。
 """
 
 import asyncio
@@ -30,6 +31,7 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 from quri_chat_core.retriever import SEARCH_ERROR_MESSAGE
 
+from src.infrastructure.answer_reminder import remind_material_question, remind_other_message
 from src.infrastructure.prepared_response import PreparedResponse
 from src.infrastructure.side_question import (
     TEMPORARY_ERRORS,
@@ -109,6 +111,26 @@ class _SearchedQuestion:
     materials: str
 
 
+@dataclass(frozen=True)
+class _Verdict:
+    is_material_question: bool
+    may_have_answer: bool
+    """2 つの聞き方のどちらかで、答えが「ない」とは言い切れなかった"""
+
+    @property
+    def lacks_answer(self) -> bool:
+        return self.is_material_question and not self.may_have_answer
+
+    @property
+    def is_other_message(self) -> bool:
+        """お礼や言い直しの依頼、Quri 自身についての質問。
+
+        教材への質問が「教材への質問ではない」と判定されることがある。検索結果を無視させると答えられなくなるので、
+        答えがありそうなら含めない。
+        """
+        return not self.is_material_question and not self.may_have_answer
+
+
 class AnswerabilityCheckedModel(WrapperModel):
     """質問で教材を検索した直後に答えの有無を見分け、ないときは決まった文を返す"""
 
@@ -121,35 +143,43 @@ class AnswerabilityCheckedModel(WrapperModel):
         run_context: RunContext[Any] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
         searched = _searched_question(messages)
-        reply = await self._fixed_reply(searched, run_context) if searched is not None else None
-        if reply is not None:
-            yield PreparedResponse(
-                model_request_parameters=model_request_parameters,
-                parts=[TextPart(reply)],
-                name=self.model_name,
-                system=self.system,
-            )
-            return
+        if searched is not None:
+            prepared = await self._prepare(messages, searched, run_context)
+            if isinstance(prepared, str):
+                yield PreparedResponse(
+                    model_request_parameters=model_request_parameters,
+                    parts=[TextPart(prepared)],
+                    name=self.model_name,
+                    system=self.system,
+                )
+                return
+            messages = prepared
         async with super().request_stream(
             messages, model_settings, model_request_parameters, run_context
         ) as response:
             yield response
 
-    async def _fixed_reply(
-        self, searched: _SearchedQuestion, run_context: RunContext[Any] | None
-    ) -> str | None:
-        """モデルに答えさせずに返す文。答えさせてよければ None"""
+    async def _prepare(
+        self,
+        messages: list[ModelMessage],
+        searched: _SearchedQuestion,
+        run_context: RunContext[Any] | None,
+    ) -> str | list[ModelMessage]:
+        """モデルに答えさせずに返す文か、答えさせるときにモデルへ渡すメッセージ"""
         try:
-            if await self._lacks_answer(searched, run_context):
-                return _NOT_CONFIRMED_JA if is_japanese(searched.asked) else _NOT_CONFIRMED_EN
+            verdict = await self._check(searched, run_context)
         except TEMPORARY_ERRORS:
             logger.exception("答えの有無を見分けられなかったので、待って質問し直すことを案内する")
             return try_later_reply(searched.asked)
-        return None
+        if verdict.lacks_answer:
+            return _NOT_CONFIRMED_JA if is_japanese(searched.asked) else _NOT_CONFIRMED_EN
+        if verdict.is_other_message:
+            return remind_other_message(messages, searched.asked)
+        return remind_material_question(messages, searched.asked, searched.question)
 
-    async def _lacks_answer(
+    async def _check(
         self, searched: _SearchedQuestion, run_context: RunContext[Any] | None
-    ) -> bool:
+    ) -> _Verdict:
         with_materials = (
             f"<materials>\n{searched.materials}\n</materials>\n\n"
             f"<question>\n{searched.question}\n</question>"
@@ -159,10 +189,21 @@ class AnswerabilityCheckedModel(WrapperModel):
             self._ask(HAS_ANSWER_INSTRUCTIONS, with_materials, run_context),
             self._ask(QUOTE_ANSWER_INSTRUCTIONS, with_materials, run_context),
         )
-        verdicts = (not is_no(is_material_question), is_no(has_answer), lacks_quote(quote))
+        is_material, no_answer, no_quote = (
+            not is_no(is_material_question),
+            is_no(has_answer),
+            lacks_quote(quote),
+        )
         # 質問や教材の文をログに残さないよう、判定だけを記録する
-        logger.info("答えの有無の見分け: 教材への質問=%s, 答えなし=%s, 引用なし=%s", *verdicts)
-        return all(verdicts)
+        logger.info(
+            "答えの有無の見分け: 教材への質問=%s, 答えなし=%s, 引用なし=%s",
+            is_material,
+            no_answer,
+            no_quote,
+        )
+        return _Verdict(
+            is_material_question=is_material, may_have_answer=not (no_answer and no_quote)
+        )
 
     async def _ask(
         self, instructions: str, content: str, run_context: RunContext[Any] | None

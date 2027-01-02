@@ -5,7 +5,7 @@ Nova は、指示しても教材を検索せずに答えたり、思考の文（
 
 - 質問を受けたら、モデルに答えさせる前に、質問の文で教材を検索する（SearchFirstModel）。
   前の会話に続く質問は、単独で通じる文に書き直してから検索する
-- 本文から思考の文を取り除く（ThinkingFilteredClient）
+- 本文から思考の文と、回答を囲むタグを取り除く（TextFilteredClient）
 
 Quri 自身についての質問に答えるための説明（ABOUT_QURI_INSTRUCTIONS）も、ここに置く。
 """
@@ -30,6 +30,7 @@ from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 
+from src.infrastructure.answer_tags import AnswerTagFilter
 from src.infrastructure.prepared_response import PreparedResponse
 from src.infrastructure.question_rewrite import rewrite_follow_up
 from src.infrastructure.side_question import TEMPORARY_ERRORS, try_later_reply
@@ -205,8 +206,22 @@ class ThinkingTextFilter:
         return blank
 
 
-class _ThinkingFilteredStream:
-    """converse_stream の event stream から、思考の文を取り除く"""
+class _TextFilter:
+    """思考の文を取り除いた後の本文から、回答を囲むタグを取り除く"""
+
+    def __init__(self) -> None:
+        self._thinking = ThinkingTextFilter()
+        self._tags = AnswerTagFilter()
+
+    def feed(self, text: str) -> str:
+        return self._tags.feed(self._thinking.feed(text))
+
+    def finish(self) -> str:
+        return self._tags.feed(self._thinking.finish()) + self._tags.finish()
+
+
+class _TextFilteredStream:
+    """converse_stream の event stream から、思考の文と回答を囲むタグを取り除く"""
 
     def __init__(self, stream: Any):
         self._stream = stream
@@ -219,12 +234,12 @@ class _ThinkingFilteredStream:
 
     @staticmethod
     def _events(stream: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
-        filters: dict[int, ThinkingTextFilter] = {}
+        filters: dict[int, _TextFilter] = {}
         for event in stream:
             block = event.get("contentBlockDelta")
             if block is not None and "text" in block["delta"]:
                 index = block["contentBlockIndex"]
-                text = filters.setdefault(index, ThinkingTextFilter()).feed(block["delta"]["text"])
+                text = filters.setdefault(index, _TextFilter()).feed(block["delta"]["text"])
                 if text:
                     yield _text_delta(index, text)
                 continue
@@ -240,8 +255,8 @@ def _text_delta(index: int, text: str) -> dict[str, Any]:
     return {"contentBlockDelta": {"contentBlockIndex": index, "delta": {"text": text}}}
 
 
-class ThinkingFilteredClient:
-    """converse_stream の本文から思考の文を取り除く bedrock-runtime のクライアント。ほかはそのまま渡す"""
+class TextFilteredClient:
+    """converse_stream の本文を整える bedrock-runtime のクライアント。ほかはそのまま渡す"""
 
     def __init__(self, client: Any):
         self._client = client
@@ -251,4 +266,4 @@ class ThinkingFilteredClient:
 
     def converse_stream(self, **params: Any) -> dict[str, Any]:
         response = self._client.converse_stream(**params)
-        return {**response, "stream": _ThinkingFilteredStream(response["stream"])}
+        return {**response, "stream": _TextFilteredStream(response["stream"])}

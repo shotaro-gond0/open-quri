@@ -31,6 +31,7 @@ from pydantic_ai.usage import RunUsage
 
 from src.config import AgentSettings
 from src.infrastructure import side_question
+from src.infrastructure.answer_tags import AnswerTagFilter
 from src.infrastructure.answerability import (
     HAS_ANSWER_INSTRUCTIONS,
     MATERIAL_QUESTION_INSTRUCTIONS,
@@ -114,6 +115,38 @@ class TestThinkingTextFilter:
 
     def test_閉じられなかった思考の文は出さない(self) -> None:
         assert _filtered("<thinking>考え中") == ""
+
+
+class TestAnswerTagFilter:
+    """回答全体を囲むタグだけを取り除き、説明の中のタグは残す"""
+
+    @pytest.mark.parametrize("size", [1, 4, 1000])
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("<answer>答えです。</answer>", "答えです。"),
+            ("\n<answer>\n答えです。", "答えです。"),
+            ("<answer>答え</answer>\n\n説明です。", "答え\n\n説明です。"),
+            ("<question>質問ですか</question>\n答えです。", "答えです。"),
+            ("<question>質問</question>\n<answer>答え</answer>", "答え"),
+            ("<question>閉じない文", "閉じない文"),
+            ("出力は <answer> と </answer> で囲みます。", None),
+            ("</answer> で閉じます。", None),
+            ("<answer>例は `<answer>x</b>` です", "例は `<answer>x</b>` です"),
+            ("  字下げ", None),
+            ("<ans", None),
+            ("<b>太字</b>", None),
+        ],
+    )
+    def test_回答を囲むタグと質問の写しを取り除く(
+        self, text: str, expected: str | None, size: int
+    ) -> None:
+        tag_filter = AnswerTagFilter()
+        chunks = [text[i : i + size] for i in range(0, len(text), size)]
+
+        output = "".join(tag_filter.feed(c) for c in chunks) + tag_filter.finish()
+
+        assert output == (text if expected is None else expected)
 
 
 def _text_turn(*texts: str) -> list[dict[str, Any]]:
@@ -276,6 +309,23 @@ class TestBedrockChat:
         assert _answer(events) == "答えです。"
         assert "thinking" not in str(events)
         assert "NN 講義ノート" in str([e for e in events if "source" in e["type"]])
+
+    async def test_回答を囲むタグを画面に出さない(self, post_chat: Any) -> None:
+        turn = _text_turn("<thinking>考え</thinking>\n<ans", "wer>答えです。</answer>")
+        provider = _FakeBedrockProvider([turn], FakeEmbedder())
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか")
+
+        assert _answer(events) == "答えです。"
+
+    async def test_モデルの知識だけでは答えないよう指示する(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([_text_turn("答え")], FakeEmbedder())
+
+        await post_chat(provider, "パーセプトロンとは何ですか")
+
+        system = "".join(block.get("text", "") for block in provider.requests[0]["system"])
+        assert "must come from the search results" in system
+        assert "answer using general knowledge" not in system
 
     async def test_語を取り出せない質問では意味の検索だけをする(self, post_chat: Any) -> None:
         provider = _FakeBedrockProvider([_text_turn("答えです。")], FakeEmbedder())
@@ -444,6 +494,71 @@ class TestAnswerability:
         assert usage.output_tokens >= 3
 
 
+def _reminder(provider: _FakeBedrockProvider) -> str:
+    """最後の要求で、検索結果の直後に書き添えた文"""
+    content = provider.requests[-1]["messages"][-1]["content"]
+    assert "toolResult" in content[0]
+    return "".join(c["text"] for c in content if "text" in c)
+
+
+class TestAnswerReminder:
+    """長い検索結果の後でも質問に答えられるよう、検索結果の直後に、今答える質問と答え方を書き添える"""
+
+    async def test_教材への質問なら質問と答え方を書き添える(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([_text_turn("答え")], FakeEmbedder())
+
+        await post_chat(provider, "パーセプトロンとは何ですか")
+
+        reminder = _reminder(provider)
+        assert "<question>パーセプトロンとは何ですか</question>" in reminder
+        assert "using the search results above" in reminder
+        assert "whole answer in Japanese" in reminder
+
+    async def test_日本語でない質問には英語で答えるよう書き添える(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([_text_turn("Answer")], FakeEmbedder())
+
+        await post_chat(provider, "What is a perceptron?")
+
+        assert "whole answer in English" in _reminder(provider)
+
+    async def test_教材への質問でなければ検索結果を使わず応えるよう書き添える(
+        self, post_chat: Any
+    ) -> None:
+        checks = _NO_ANSWER | {MATERIAL_QUESTION_INSTRUCTIONS: "NO"}
+        provider = _FakeBedrockProvider([_text_turn("どういたしまして")], FakeEmbedder(), checks)
+
+        await post_chat(provider, "ありがとう")
+
+        reminder = _reminder(provider)
+        assert "<message>ありがとう</message>" in reminder
+        assert "Ignore the search results above" in reminder
+
+    @pytest.mark.parametrize(
+        "check",
+        [
+            {HAS_ANSWER_INSTRUCTIONS: "YES"},
+            {QUOTE_ANSWER_INSTRUCTIONS: '{"quote": "本文", "answerable": true}'},
+        ],
+        ids=["答えがある", "引用がある"],
+    )
+    async def test_教材への質問でないと判定されても答えがありそうなら検索結果で答えさせる(
+        self, post_chat: Any, check: _Checks
+    ) -> None:
+        checks = _NO_ANSWER | {MATERIAL_QUESTION_INSTRUCTIONS: "NO"} | check
+        provider = _FakeBedrockProvider([_text_turn("答え")], FakeEmbedder(), checks)
+
+        await post_chat(provider, "AI は会話を記憶しているのですか")
+
+        assert "using the search results above" in _reminder(provider)
+
+    async def test_検索に失敗したときは書き添えない(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([_text_turn("参照できません。")], _FailingEmbedder())
+
+        await post_chat(provider, "パーセプトロンとは何ですか")
+
+        assert _reminder(provider) == ""
+
+
 class TestAnswerabilityFailure:
     """見分けに失敗したときは、確かめられていない内容をモデルに答えさせない"""
 
@@ -539,7 +654,7 @@ class TestFollowUpQuestion:
             if r["system"][0]["text"] == instructions
         ]
 
-    async def test_書き直した文で検索と見分けをし_モデルには元の質問を渡す(
+    async def test_書き直した文で検索と見分けをし_モデルには元の質問と両方を渡す(
         self, post_chat: Any
     ) -> None:
         provider = _FakeBedrockProvider(
@@ -561,7 +676,7 @@ class TestFollowUpQuestion:
             if "text" in c
         ]
         assert "それを詳しく" in texts
-        assert self._REWRITTEN not in texts
+        assert f"<question>{self._REWRITTEN}</question>" in _reminder(provider)
         assert _answer(events) == "次の答え"
 
     async def test_会話の最初の質問では書き直しを尋ねない(self, post_chat: Any) -> None:

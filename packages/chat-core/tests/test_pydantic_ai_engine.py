@@ -144,6 +144,7 @@ def _make_engine(
     engine._capabilities = ()
     engine._trace_sink = None
     engine._inline_source_refs = False
+    engine._materials_only = False
     return engine
 
 
@@ -173,6 +174,7 @@ def _make_scripted_engine(
     engine._capabilities = ()
     engine._trace_sink = None
     engine._inline_source_refs = False
+    engine._materials_only = False
     return engine
 
 
@@ -1566,3 +1568,31 @@ class TestInlineSourceRefs:
 
         assert shown == text.replace("[S9]", "")
         assert sources == []
+
+
+class TestMaterialsOnly:
+    @staticmethod
+    async def _prompt(**options: Any) -> str:
+        prompts: list[str] = []
+
+        async def stream(_messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[str]:
+            prompts.append(info.instructions or "")
+            yield "回答"
+
+        engine = PydanticAIChatEngine(model=FunctionModel(stream_function=stream), **options)
+        _ = [e async for e in engine.stream_response("質問", ())]
+        return prompts[0]
+
+    async def test_モデルの知識だけで答えず_教材にない部分を伝えるよう指示する(self) -> None:
+        prompt = await self._prompt(materials_only=True)
+
+        assert "answer using general knowledge" not in prompt
+        assert "must come from the search results" in prompt
+        assert "「〜については、教材に書かれていません。」" in prompt
+        assert "「モデルの推論: 」" in prompt
+
+    async def test_指定しなければ一般知識で補える指示のままにする(self) -> None:
+        prompt = await self._prompt()
+
+        assert "answer using general knowledge" in prompt
+        assert "「モデルの推論: 」" not in prompt

@@ -20,7 +20,7 @@ from quri_chat_core.infrastructure.config import OpenAICredentials, build_async_
 
 from src.config import AgentSettings, BedrockEmbeddingName
 from src.infrastructure.answerability import AnswerabilityCheckedModel
-from src.infrastructure.bedrock_chat import SearchFirstModel, ThinkingFilteredClient
+from src.infrastructure.bedrock_chat import SearchFirstModel, TextFilteredClient
 from src.infrastructure.bedrock_embeddings import NovaEmbedder, TitanEmbedder
 from src.infrastructure.embeddings import Embedder, GeminiEmbedder, OpenAIEmbedder
 
@@ -71,7 +71,7 @@ class BedrockLlmProvider:
         self._embedding = embedding
 
     def create_chat_model(self, model_name: str) -> Model:
-        client = cast(Any, ThinkingFilteredClient(self._client))
+        client = cast(Any, TextFilteredClient(self._client))
         model = BedrockConverseModel(model_name, provider=BedrockProvider(bedrock_client=client))
         return SearchFirstModel(AnswerabilityCheckedModel(model))
 
