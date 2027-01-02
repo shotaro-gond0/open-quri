@@ -3,15 +3,17 @@
 Nova は、指示しても教材を検索せずに答えたり、思考の文（<thinking>〜</thinking>）を本文に書いたりする。
 指示に頼らず、次の 2 つをプログラムで行う。OpenAI と Gemini の動きは変えない。
 
-- 質問を受けたら、モデルを呼ぶ前に、質問の文で教材を検索する（SearchFirstModel）
+- 質問を受けたら、モデルに答えさせる前に、質問の文で教材を検索する（SearchFirstModel）。
+  前の会話に続く質問は、単独で通じる文に書き直してから検索する
 - 本文から思考の文を取り除く（ThinkingFilteredClient）
 
 Quri 自身についての質問に答えるための説明（ABOUT_QURI_INSTRUCTIONS）も、ここに置く。
 """
 
+import logging
 import re
 import unicodedata
-from collections.abc import AsyncGenerator, Iterable, Iterator
+from collections.abc import AsyncGenerator, Iterable, Iterator, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import uuid4
@@ -20,6 +22,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
+    TextPart,
     ToolCallPart,
     UserPromptPart,
 )
@@ -28,6 +31,10 @@ from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
 
 from src.infrastructure.prepared_response import PreparedResponse
+from src.infrastructure.question_rewrite import rewrite_follow_up
+from src.infrastructure.side_question import TEMPORARY_ERRORS, try_later_reply
+
+logger = logging.getLogger(__name__)
 
 # Quri 自身についての質問は、教材を検索しても答えが見つからないことがある。実際にある機能だけを書く
 ABOUT_QURI_INSTRUCTIONS = (
@@ -70,11 +77,11 @@ class SearchFirstModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
-        calls = _search_calls(messages, model_request_parameters)
-        if calls:
+        parts = await self._parts_before_answer(messages, model_request_parameters, run_context)
+        if parts:
             yield PreparedResponse(
                 model_request_parameters=model_request_parameters,
-                parts=calls,
+                parts=parts,
                 name=self.model_name,
                 system=self.system,
             )
@@ -84,14 +91,31 @@ class SearchFirstModel(WrapperModel):
         ) as response:
             yield response
 
+    async def _parts_before_answer(
+        self,
+        messages: list[ModelMessage],
+        parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None,
+    ) -> Sequence[TextPart | ToolCallPart]:
+        """最後のメッセージが質問なら、教材の検索の呼び出しを返す。
 
-def _search_calls(
-    messages: list[ModelMessage], parameters: ModelRequestParameters
-) -> list[ToolCallPart]:
-    """最後のメッセージが質問なら、使える検索ツールの呼び出しを返す"""
-    question = _latest_question(messages)
-    if question is None:
-        return []
+        質問を書き直せなかったときは、関係のない教材で答えさせないよう、待って質問し直す案内を返す。
+        """
+        question = _latest_question(messages)
+        if question is None:
+            return []
+        try:
+            search_text = await rewrite_follow_up(
+                self.wrapped, question, messages[:-1], run_context
+            )
+        except TEMPORARY_ERRORS:
+            logger.exception("質問を書き直せなかったので、待って質問し直すことを案内する")
+            return [TextPart(try_later_reply(question))]
+        return _search_calls(search_text, parameters)
+
+
+def _search_calls(question: str, parameters: ModelRequestParameters) -> list[ToolCallPart]:
+    """使える検索ツールの呼び出しを返す"""
     queries = {"keyword_search": extract_keywords(question), "vector_search": question.strip()}
     available = {tool.name for tool in parameters.function_tools}
     return [

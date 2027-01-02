@@ -30,7 +30,7 @@ from pydantic_ai.models.function import FunctionModel
 from pydantic_ai.usage import RunUsage
 
 from src.config import AgentSettings
-from src.infrastructure import answerability
+from src.infrastructure import side_question
 from src.infrastructure.answerability import (
     HAS_ANSWER_INSTRUCTIONS,
     MATERIAL_QUESTION_INSTRUCTIONS,
@@ -46,6 +46,10 @@ from src.infrastructure.bedrock_chat import (
 )
 from src.infrastructure.embeddings import Embedder
 from src.infrastructure.llm_provider import BedrockLlmProvider
+from src.infrastructure.question_rewrite import (
+    NEEDS_CONVERSATION_INSTRUCTIONS,
+    REWRITE_INSTRUCTIONS,
+)
 from src.main import create_app
 from tests.conftest import FakeEmbedder, parse_sse_events
 
@@ -144,6 +148,8 @@ _HAS_ANSWER: _Checks = {
     MATERIAL_QUESTION_INSTRUCTIONS: "YES",
     HAS_ANSWER_INSTRUCTIONS: "YES",
     QUOTE_ANSWER_INSTRUCTIONS: '{"asked": "定義", "quote": "本文", "answerable": true}',
+    NEEDS_CONVERSATION_INSTRUCTIONS: "NO",
+    REWRITE_INSTRUCTIONS: "",
 }
 _NO_ANSWER: _Checks = {
     MATERIAL_QUESTION_INSTRUCTIONS: "YES",
@@ -215,6 +221,7 @@ class _FakeBedrockProvider(BedrockLlmProvider):
 @pytest.fixture
 async def post_chat(index_conn: sqlite3.Connection, tmp_path: Path) -> AsyncIterator[Any]:
     async def post(provider: _FakeBedrockProvider, *messages: str) -> list[dict]:
+        """messages を同じスレッドに順に送り、最後の応答のイベントを返す"""
         settings = AgentSettings(
             llm_provider="bedrock",
             answer_agent_model_name="amazon.nova-lite-v1:0",
@@ -233,6 +240,8 @@ async def post_chat(index_conn: sqlite3.Connection, tmp_path: Path) -> AsyncIter
                 response = await client.post("/v1/chat", json={**body, "message": message})
                 assert response.status_code == 200
                 events = parse_sse_events(response.text)
+                thread = next(e for e in events if e["type"] == "data-thread")
+                body["thread_id"] = thread["data"]["threadId"]
         return events
 
     yield post
@@ -396,7 +405,8 @@ class TestAnswerability:
         assert _answer(events).startswith(
             "入力された内容は、教材で答えが確認できる質問ではありませんでした。"
         )
-        assert len(provider.check_requests) == 6
+        sent = [r["system"][0]["text"] for r in provider.check_requests]
+        assert sent.count(HAS_ANSWER_INSTRUCTIONS) == 2
 
     async def test_両方の検索で見つかった教材は見分けに_1_度だけ渡す(self, post_chat: Any) -> None:
         provider = _FakeBedrockProvider([], FakeEmbedder(), _NO_ANSWER)
@@ -439,7 +449,7 @@ class TestAnswerabilityFailure:
 
     @pytest.fixture(autouse=True)
     def no_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(answerability, "RETRY_WAIT_SECONDS", (0, 0))
+        monkeypatch.setattr(side_question, "RETRY_WAIT_SECONDS", (0, 0))
 
     @pytest.mark.parametrize(
         ("code", "status"),
@@ -500,3 +510,152 @@ class TestAnswerabilityFailure:
         assert events[-1] == {"type": "finish", "reason": "error"}
         sent = [r["system"][0]["text"] for r in provider.check_requests]
         assert sent.count(HAS_ANSWER_INSTRUCTIONS) == 1
+
+
+def _search_queries(events: list[dict]) -> dict[str, str]:
+    return {
+        e["toolName"]: e["input"]["query"] for e in events if e["type"] == "tool-input-available"
+    }
+
+
+class TestFollowUpQuestion:
+    """前の会話に続く質問は、単独で通じる質問に書き直してから、検索と見分けをする"""
+
+    _REWRITTEN = "パーセプトロンの学習率について、詳しく教えてください。"
+    _REWRITE: _Checks = {
+        NEEDS_CONVERSATION_INSTRUCTIONS: "YES",
+        REWRITE_INSTRUCTIONS: _REWRITTEN,
+    }
+
+    @pytest.fixture(autouse=True)
+    def no_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(side_question, "RETRY_WAIT_SECONDS", (0, 0))
+
+    @staticmethod
+    def _sent(provider: _FakeBedrockProvider, instructions: str) -> list[str]:
+        return [
+            r["messages"][0]["content"][0]["text"]
+            for r in provider.check_requests
+            if r["system"][0]["text"] == instructions
+        ]
+
+    async def test_書き直した文で検索と見分けをし_モデルには元の質問を渡す(
+        self, post_chat: Any
+    ) -> None:
+        provider = _FakeBedrockProvider(
+            [_text_turn("最初の答え"), _text_turn("次の答え")], FakeEmbedder(), self._REWRITE
+        )
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか", "それを詳しく")
+
+        assert _search_queries(events) == {
+            "keyword_search": extract_keywords(self._REWRITTEN),
+            "vector_search": self._REWRITTEN,
+        }
+        assert self._REWRITTEN in self._sent(provider, HAS_ANSWER_INSTRUCTIONS)[-1]
+        texts = [
+            c["text"]
+            for m in provider.requests[-1]["messages"]
+            if m["role"] == "user"
+            for c in m["content"]
+            if "text" in c
+        ]
+        assert "それを詳しく" in texts
+        assert self._REWRITTEN not in texts
+        assert _answer(events) == "次の答え"
+
+    async def test_会話の最初の質問では書き直しを尋ねない(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([_text_turn("答え")], FakeEmbedder(), self._REWRITE)
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか")
+
+        assert _search_queries(events)["vector_search"] == "パーセプトロンとは何ですか"
+        assert self._sent(provider, REWRITE_INSTRUCTIONS) == []
+
+    async def test_書き直しには直近の_3_往復と今回の質問を渡す(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider(
+            [_text_turn(f"答え{i}") for i in range(1, 6)], FakeEmbedder(), self._REWRITE
+        )
+
+        await post_chat(provider, *(f"質問{i}" for i in range(1, 6)))
+
+        for instructions in (NEEDS_CONVERSATION_INSTRUCTIONS, REWRITE_INSTRUCTIONS):
+            sent = self._sent(provider, instructions)[-1]
+            assert re.findall(r"質問\d|答え\d", sent) == [
+                *("質問2", "答え2", "質問3", "答え3", "質問4", "答え4"),
+                "質問5",
+            ]
+
+    @pytest.mark.parametrize(
+        "checks",
+        [
+            {NEEDS_CONVERSATION_INSTRUCTIONS: "NO"},
+            {REWRITE_INSTRUCTIONS: "学習率とは何ですか？"},
+            {REWRITE_INSTRUCTIONS: "<message>\n\n</message>"},
+        ],
+        ids=["書き直しが要らない", "記号だけの違い", "書き直しが空"],
+    )
+    async def test_書き直しを使わないときは元の質問で検索する(
+        self, post_chat: Any, checks: _Checks
+    ) -> None:
+        provider = _FakeBedrockProvider(
+            [_text_turn("最初の答え"), _text_turn("次の答え")],
+            FakeEmbedder(),
+            self._REWRITE | checks,
+        )
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか", "学習率とは何ですか")
+
+        assert _search_queries(events)["vector_search"] == "学習率とは何ですか"
+
+    async def test_日本語でない質問は日本語に書き直さないよう指示し案内も英語で返す(
+        self, post_chat: Any
+    ) -> None:
+        checks = _NO_ANSWER | self._REWRITE
+        provider = _FakeBedrockProvider([], FakeEmbedder(), checks)
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか", "Why is that?")
+
+        assert "Do not write in Japanese." in self._sent(provider, REWRITE_INSTRUCTIONS)[-1]
+        assert _answer(events).startswith("What you entered was not a question")
+
+    async def test_書き直しの一時的な失敗は_2_回までやり直す(self, post_chat: Any) -> None:
+        error = _bedrock_error("ThrottlingException", 429)
+        provider = _FakeBedrockProvider(
+            [_text_turn("最初の答え"), _text_turn("次の答え")],
+            FakeEmbedder(),
+            self._REWRITE | {REWRITE_INSTRUCTIONS: [error, error, self._REWRITTEN]},
+        )
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか", "それを詳しく")
+
+        assert _search_queries(events)["vector_search"] == self._REWRITTEN
+
+    async def test_書き直しに失敗したら検索も回答もせず待つよう案内する(
+        self, post_chat: Any
+    ) -> None:
+        provider = _FakeBedrockProvider(
+            [_text_turn("最初の答え")],
+            FakeEmbedder(),
+            self._REWRITE | {REWRITE_INSTRUCTIONS: _bedrock_error("ThrottlingException", 429)},
+        )
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか", "それを詳しく")
+
+        assert _answer(events) == (
+            "ただいま確認できません。少し待ってから、もう一度質問してください。"
+        )
+        assert _search_queries(events) == {}
+        assert len(provider.requests) == 1
+
+    async def test_待っても直らない失敗はエラーとして伝える(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider(
+            [_text_turn("最初の答え")],
+            FakeEmbedder(),
+            self._REWRITE | {REWRITE_INSTRUCTIONS: _bedrock_error("AccessDeniedException", 403)},
+        )
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか", "それを詳しく")
+
+        assert _answer(events) == ""
+        assert events[-1] == {"type": "finish", "reason": "error"}
