@@ -41,6 +41,7 @@ from src.infrastructure.answerability import (
     is_no,
     parts_have_answer,
     quote_has_answer,
+    split_partly_missing,
 )
 from src.infrastructure.bedrock_chat import (
     ABOUT_QURI_INSTRUCTIONS,
@@ -466,7 +467,7 @@ class TestAnswerability:
 
         events = await post_chat(provider, "パーセプトロンとは何ですか")
 
-        assert _answer(events) == "答えです。"
+        assert _answer(events).startswith("答えです。")
 
     @pytest.mark.parametrize("unreadable", [PARTS_ANSWER_INSTRUCTIONS, QUOTE_ANSWER_INSTRUCTIONS])
     async def test_片方の応答だけを読み取れなければ読み取れたほうで決める(
@@ -545,6 +546,116 @@ def _reminder(provider: _FakeBedrockProvider) -> str:
     content = provider.requests[-1]["messages"][-1]["content"]
     assert "toolResult" in content[0]
     return "".join(c["text"] for c in content if "text" in c)
+
+
+def _named_parts(**answerable: bool) -> str:
+    return json.dumps(
+        {"parts": [{"asked": k, "quote": "", "answerable": v} for k, v in answerable.items()]}
+    )
+
+
+class TestPartlyMissing:
+    """一部だけ教材に答えがある質問では、ない部分をモデルに書かせず、決まった文で伝える"""
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            (_named_parts(利点=True, 料金=False, 歴史=False), (["利点"], ["料金", "歴史"])),
+            (_named_parts(利点=True), None),
+            (_named_parts(料金=False), None),
+            ('{"parts": [{"asked": "利点", "answerable": true}, {"asked": "料金"}]}', None),
+            ('{"parts": [{"asked": "利点", "answerable": true}, {"answerable": false}]}', None),
+            ("読み取れない", None),
+        ],
+        ids=[
+            "一部だけない",
+            "全部ある",
+            "全部ない",
+            "有無が読めない",
+            "聞かれたことが読めない",
+            "全体",
+        ],
+    )
+    def test_答えがある部分とない部分に分ける(
+        self, reply: str, expected: tuple[list[str], list[str]] | None
+    ) -> None:
+        assert split_partly_missing(reply) == expected
+
+    async def test_答えがある部分だけを答えさせ_ない部分は回答の最後に足す(
+        self, post_chat: Any
+    ) -> None:
+        checks = {PARTS_ANSWER_INSTRUCTIONS: _named_parts(定義=True, 特許の数=False)}
+        provider = _FakeBedrockProvider(
+            [_text_turn("定義は", "こうです。")], FakeEmbedder(), checks
+        )
+
+        events = await post_chat(provider, "パーセプトロンの定義と特許の数は？")
+
+        assert _answer(events) == (
+            "定義はこうです。\n\n次の内容については、教材で答えを確認できませんでした。\n- 「特許の数」"
+        )
+        assert "<question>定義</question>" in _reminder(provider)
+        assert "特許の数" not in _reminder(provider)
+
+    async def test_日本語でない質問には英語の文を足す(self, post_chat: Any) -> None:
+        checks = {PARTS_ANSWER_INSTRUCTIONS: _named_parts(definition=True, inventor=False)}
+        provider = _FakeBedrockProvider([_text_turn("It is...")], FakeEmbedder(), checks)
+
+        events = await post_chat(provider, "What is a perceptron, and who invented it?")
+
+        assert _answer(events).endswith(
+            '\n\nI could not confirm the following in the course materials.\n- "inventor"'
+        )
+
+    async def test_足した文も会話の続きでモデルに渡す(self, post_chat: Any) -> None:
+        checks: _Checks = {
+            PARTS_ANSWER_INSTRUCTIONS: [_named_parts(定義=True, 特許の数=False), _parts(True)]
+        }
+        provider = _FakeBedrockProvider(
+            [_text_turn("答え"), _text_turn("次の答え")], FakeEmbedder(), checks
+        )
+
+        await post_chat(provider, "パーセプトロンの定義と特許の数は？", "学習率とは何ですか")
+
+        assert "教材で答えを確認できませんでした" in str(provider.requests[-1]["messages"])
+
+    async def test_教材への質問でなければ文を足さない(self, post_chat: Any) -> None:
+        checks = {
+            MATERIAL_QUESTION_INSTRUCTIONS: "NO",
+            PARTS_ANSWER_INSTRUCTIONS: _named_parts(短く=True, 追加=False),
+        }
+        provider = _FakeBedrockProvider([_text_turn("答え")], FakeEmbedder(), checks)
+
+        events = await post_chat(provider, "もっと短くして")
+
+        assert _answer(events) == "答え"
+
+    async def test_モデルが検索を重ねたときは文を足さない(self, post_chat: Any) -> None:
+        """重ねた検索で、ない部分の答えが見つかることがある"""
+        checks = {PARTS_ANSWER_INSTRUCTIONS: _named_parts(定義=True, 特許の数=False)}
+        search = [
+            {"messageStart": {"role": "assistant"}},
+            {
+                "contentBlockStart": {
+                    "contentBlockIndex": 0,
+                    "start": {"toolUse": {"toolUseId": "t1", "name": "vector_search"}},
+                }
+            },
+            {
+                "contentBlockDelta": {
+                    "contentBlockIndex": 0,
+                    "delta": {"toolUse": {"input": '{"query": "特許"}'}},
+                }
+            },
+            {"contentBlockStop": {"contentBlockIndex": 0}},
+            {"messageStop": {"stopReason": "tool_use"}},
+            {"metadata": {"usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}}},
+        ]
+        provider = _FakeBedrockProvider([search, _text_turn("答え")], FakeEmbedder(), checks)
+
+        events = await post_chat(provider, "パーセプトロンの定義と特許の数は？")
+
+        assert _answer(events) == "答え"
 
 
 class TestAnswerReminder:

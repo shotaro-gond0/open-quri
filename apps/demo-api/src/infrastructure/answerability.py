@@ -6,6 +6,8 @@ Nova は、教材に答えがなくても、そう伝えるよう指示しただ
 「ある」とみなす。
 見分けの呼び出しに失敗した場合は、確かめられていない内容を答えさせないよう、待って質問し直すことを案内する。
 モデルに答えさせるときは、見分けの結果に合わせて、検索結果の直後に答え方を書き添える（answer_reminder）。
+一部だけ答えがある質問では、ない部分をモデルに書かせると推測で埋めるので、ある部分だけを答えさせ、ない部分は
+決まった文で回答の最後に足す（appended_response）。
 """
 
 import asyncio
@@ -33,6 +35,7 @@ from pydantic_ai.settings import ModelSettings
 from quri_chat_core.retriever import SEARCH_ERROR_MESSAGE
 
 from src.infrastructure.answer_reminder import remind_material_question, remind_other_message
+from src.infrastructure.appended_response import AppendedTextResponse
 from src.infrastructure.prepared_response import PreparedResponse
 from src.infrastructure.side_question import (
     TEMPORARY_ERRORS,
@@ -95,6 +98,8 @@ _NOT_CONFIRMED_EN = (
     "I searched them but did not find a passage that answers your question. "
     "Rephrasing the question may help."
 )
+_PARTLY_MISSING_JA = "次の内容については、教材で答えを確認できませんでした。"
+_PARTLY_MISSING_EN = "I could not confirm the following in the course materials."
 _SOURCE_START = re.compile(r"^(?=\[quri:source:S\d+\]$)", re.MULTILINE)
 _CHECK_MAX_TOKENS = 400
 
@@ -117,6 +122,24 @@ def parts_have_answer(reply: str) -> bool | None:
     if True in verdicts:
         return True
     return None if None in verdicts else False
+
+
+def split_partly_missing(reply: str) -> tuple[list[str], list[str]] | None:
+    """PARTS_ANSWER_INSTRUCTIONS への応答から、答えがある部分と、ない部分を取り出す。
+
+    両方があるときだけ返す。一部でも読み取れなければ、誤って「ない」と伝えないよう None にする。
+    """
+    parts = _json_object(reply).get("parts")
+    if not isinstance(parts, list):
+        return None
+    found: dict[bool, list[str]] = {True: [], False: []}
+    for part in parts:
+        answerable = _answerable(part)
+        asked = part.get("asked") if isinstance(part, dict) else None
+        if answerable is None or not isinstance(asked, str) or not asked.strip():
+            return None
+        found[answerable].append(" ".join(asked.split()))
+    return (found[True], found[False]) if found[True] and found[False] else None
 
 
 def _answerable(value: object) -> bool | None:
@@ -149,6 +172,8 @@ class _Verdict:
     """聞かれたことを分けて尋ねたとき、1 つでも答えがあるとしたか。読み取れなければ None"""
     quote_has_answer: bool | None
     """答えになる文を引用できるとしたか。読み取れなければ None"""
+    partly_missing: tuple[list[str], list[str]] | None
+    """一部だけ答えがあるときの、答えがある部分と、ない部分"""
 
     @property
     def lacks_answer(self) -> bool:
@@ -165,6 +190,14 @@ class _Verdict:
         return not self.is_material_question and self.quote_has_answer is False
 
 
+@dataclass(frozen=True)
+class _Prepared:
+    messages: list[ModelMessage]
+    """モデルへ渡すメッセージ"""
+    appended: str = ""
+    """モデルの回答の最後に足す文"""
+
+
 class AnswerabilityCheckedModel(WrapperModel):
     """質問で教材を検索した直後に答えの有無を見分け、ないときは決まった文を返す"""
 
@@ -176,6 +209,7 @@ class AnswerabilityCheckedModel(WrapperModel):
         model_request_parameters: ModelRequestParameters,
         run_context: RunContext[Any] | None = None,
     ) -> AsyncGenerator[StreamedResponse]:
+        appended = ""
         searched = _searched_question(messages)
         if searched is not None:
             prepared = await self._prepare(messages, searched, run_context)
@@ -187,19 +221,23 @@ class AnswerabilityCheckedModel(WrapperModel):
                     system=self.system,
                 )
                 return
-            messages = prepared
+            messages, appended = prepared.messages, prepared.appended
         async with super().request_stream(
             messages, model_settings, model_request_parameters, run_context
         ) as response:
-            yield response
+            yield (
+                AppendedTextResponse(model_request_parameters, response, appended)
+                if appended
+                else response
+            )
 
     async def _prepare(
         self,
         messages: list[ModelMessage],
         searched: _SearchedQuestion,
         run_context: RunContext[Any] | None,
-    ) -> str | list[ModelMessage]:
-        """モデルに答えさせずに返す文か、答えさせるときにモデルへ渡すメッセージ"""
+    ) -> str | _Prepared:
+        """モデルに答えさせずに返す文か、答えさせるときに使うもの"""
         try:
             verdict = await self._check(searched, run_context)
         except TEMPORARY_ERRORS:
@@ -208,8 +246,13 @@ class AnswerabilityCheckedModel(WrapperModel):
         if verdict.lacks_answer:
             return _NOT_CONFIRMED_JA if is_japanese(searched.asked) else _NOT_CONFIRMED_EN
         if verdict.is_other_message:
-            return remind_other_message(messages, searched.asked)
-        return remind_material_question(messages, searched.asked, searched.question)
+            return _Prepared(remind_other_message(messages, searched.asked))
+        question, appended = searched.question, ""
+        if verdict.is_material_question and verdict.partly_missing:
+            answered, missing = verdict.partly_missing
+            question = " / ".join(answered)
+            appended = _partly_missing_note(searched.asked, missing)
+        return _Prepared(remind_material_question(messages, searched.asked, question), appended)
 
     async def _check(
         self, searched: _SearchedQuestion, run_context: RunContext[Any] | None
@@ -227,6 +270,7 @@ class AnswerabilityCheckedModel(WrapperModel):
             is_material_question=not is_no(material_reply),
             parts_have_answer=parts_have_answer(parts_reply),
             quote_has_answer=quote_has_answer(quote_reply),
+            partly_missing=split_partly_missing(parts_reply),
         )
         # 質問や教材の文をログに残さないよう、判定だけを記録する
         logger.info(
@@ -247,6 +291,15 @@ class AnswerabilityCheckedModel(WrapperModel):
             max_tokens=_CHECK_MAX_TOKENS,
             run_context=run_context,
         )
+
+
+def _partly_missing_note(asked: str, missing: list[str]) -> str:
+    # 質問から取り出した言葉は「〜も教えてください。」のような文のこともあるので、引用だと分かるように囲む
+    if is_japanese(asked):
+        lines = [_PARTLY_MISSING_JA, *(f"- 「{m}」" for m in missing)]
+    else:
+        lines = [_PARTLY_MISSING_EN, *(f'- "{m}"' for m in missing)]
+    return "\n\n" + "\n".join(lines)
 
 
 def _searched_question(messages: list[ModelMessage]) -> _SearchedQuestion | None:
