@@ -234,7 +234,9 @@ _INLINE_SOURCE_RULES = (
     "your previous answer), ignore the search results, write no references, and simply respond to "
     "the message using the conversation so far.\n"
     "- If it is a question and no search result contains its answer, begin the answer by saying "
-    "that the course materials do not confirm it (in Japanese: 「教材では確かめられませんでした。」), "
+    "that what they entered was not a question whose answer can be confirmed in the course "
+    "materials (in Japanese: "
+    "「入力された内容は、教材で答えが確認できる質問ではありませんでした。」), "
     "and write no references to results that are only loosely related.\n"
     "- If the search results do contain the answer, answer from them and do not say this.\n"
 )

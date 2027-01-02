@@ -1558,7 +1558,7 @@ class TestInlineSourceRefs:
         _, _, prompt, _ = await self._answer("どういたしまして。")
 
         assert "ignore the search results" in prompt
-        assert "教材では確かめられませんでした。" in prompt
+        assert "入力された内容は、教材で答えが確認できる質問ではありませんでした。" in prompt
 
     @pytest.mark.parametrize("text", ["番号のない回答です。", "検索で返っていない番号です[S9]。"])
     async def test_根拠を確かめられない回答には引用を付けない(self, text: str) -> None:

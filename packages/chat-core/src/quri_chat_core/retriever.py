@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 RetrievalToolName = Literal["keyword_search", "vector_search"]
 
 _EMPTY_RESULT_MESSAGE = "（関連する教材が見つかりませんでした）"
-_ERROR_MESSAGE = "（教材検索でエラーが発生しました）"
+SEARCH_ERROR_MESSAGE = "（教材検索でエラーが発生しました）"
 
 
 class Retriever(Protocol):
@@ -95,7 +95,7 @@ def build_retrieval_tool_factory(
                 )
             except Exception:
                 logger.exception("%s 例外", tool_name)
-                return _ERROR_MESSAGE
+                return SEARCH_ERROR_MESSAGE
 
         retrieval_tool.__name__ = tool_name
         retrieval_tool.__qualname__ = tool_name

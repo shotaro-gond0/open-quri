@@ -11,10 +11,8 @@ Quri 自身についての質問に答えるための説明（ABOUT_QURI_INSTRUC
 
 import re
 import unicodedata
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncGenerator, Iterable, Iterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -22,13 +20,14 @@ from pydantic_ai import RunContext
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
-    ModelResponseStreamEvent,
     ToolCallPart,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings
+
+from src.infrastructure.prepared_response import PreparedResponse
 
 # Quri 自身についての質問は、教材を検索しても答えが見つからないことがある。実際にある機能だけを書く
 ABOUT_QURI_INSTRUCTIONS = (
@@ -56,39 +55,6 @@ def extract_keywords(question: str) -> str:
     return " ".join(dict.fromkeys(words))
 
 
-@dataclass
-class _SearchCalls(StreamedResponse):
-    """モデルの代わりに、教材の検索を求める応答"""
-
-    calls: list[ToolCallPart]
-    name: str
-    system: str
-    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
-
-    async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
-        for call in self.calls:
-            yield self._parts_manager.handle_part(vendor_part_id=call.tool_call_id, part=call)
-
-    async def close_stream(self) -> None:
-        """閉じる接続はない"""
-
-    @property
-    def model_name(self) -> str:
-        return self.name
-
-    @property
-    def provider_name(self) -> str:
-        return self.system
-
-    @property
-    def provider_url(self) -> None:
-        return None
-
-    @property
-    def timestamp(self) -> datetime:
-        return self.created_at
-
-
 class SearchFirstModel(WrapperModel):
     """質問への最初の応答を、教材の検索の呼び出しに置き換える。
 
@@ -106,9 +72,9 @@ class SearchFirstModel(WrapperModel):
     ) -> AsyncGenerator[StreamedResponse]:
         calls = _search_calls(messages, model_request_parameters)
         if calls:
-            yield _SearchCalls(
+            yield PreparedResponse(
                 model_request_parameters=model_request_parameters,
-                calls=calls,
+                parts=calls,
                 name=self.model_name,
                 system=self.system,
             )

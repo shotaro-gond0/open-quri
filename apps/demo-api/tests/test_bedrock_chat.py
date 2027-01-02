@@ -1,9 +1,11 @@
 """LLM_PROVIDER=bedrock でのチャットのテスト
 
 create_app が組み立てる本物のチャットエンジンを使い、Bedrock の呼び出しだけを差し替える。
-モデルの判断によらず教材を検索してから答えることと、思考の文を画面に出さないことを確かめる。
+モデルの判断によらず教材を検索してから答えること、教材に答えがない質問には決まった文を返すこと、
+思考の文を画面に出さないことを確かめる。
 """
 
+import re
 import sqlite3
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -12,8 +14,29 @@ from typing import Any
 import boto3
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pydantic_ai import RunContext
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.usage import RunUsage
 
 from src.config import AgentSettings
+from src.infrastructure.answerability import (
+    HAS_ANSWER_INSTRUCTIONS,
+    MATERIAL_QUESTION_INSTRUCTIONS,
+    QUOTE_ANSWER_INSTRUCTIONS,
+    AnswerabilityCheckedModel,
+    is_no,
+    lacks_quote,
+)
 from src.infrastructure.bedrock_chat import (
     ABOUT_QURI_INSTRUCTIONS,
     ThinkingTextFilter,
@@ -113,10 +136,30 @@ class _FailingEmbedder(FakeEmbedder):
         raise RuntimeError("埋め込みの API が使えません")
 
 
-class _FakeBedrockProvider(BedrockLlmProvider):
-    """converse_stream と埋め込みだけを差し替えた BedrockLlmProvider"""
+_HAS_ANSWER: dict[str, str | Exception] = {
+    MATERIAL_QUESTION_INSTRUCTIONS: "YES",
+    HAS_ANSWER_INSTRUCTIONS: "YES",
+    QUOTE_ANSWER_INSTRUCTIONS: '{"asked": "定義", "quote": "本文", "answerable": true}',
+}
+_NO_ANSWER: dict[str, str | Exception] = {
+    MATERIAL_QUESTION_INSTRUCTIONS: "YES",
+    HAS_ANSWER_INSTRUCTIONS: "NO",
+    QUOTE_ANSWER_INSTRUCTIONS: '{"asked": "定義", "quote": "", "answerable": false}',
+}
 
-    def __init__(self, turns: list[list[dict[str, Any]]], embedder: Embedder):
+
+class _FakeBedrockProvider(BedrockLlmProvider):
+    """Bedrock の呼び出しと埋め込みだけを差し替えた BedrockLlmProvider
+
+    checks は、答えの有無を見分ける呼び出しへの応答。例外を渡すと、その呼び出しを失敗させる。
+    """
+
+    def __init__(
+        self,
+        turns: list[list[dict[str, Any]]],
+        embedder: Embedder,
+        checks: dict[str, str | Exception] | None = None,
+    ):
         session = boto3.Session(
             aws_access_key_id="fake", aws_secret_access_key="fake", region_name="us-east-1"
         )
@@ -124,12 +167,27 @@ class _FakeBedrockProvider(BedrockLlmProvider):
         self.requests: list[dict[str, Any]] = []
         self._turns = turns
         self._embedder = embedder
+        self.check_requests: list[dict[str, Any]] = []
+        self._checks = _HAS_ANSWER | (checks or {})
         self._client.converse_stream = self._converse_stream
+        self._client.converse = self._converse
 
     def _converse_stream(self, **params: Any) -> dict[str, Any]:
         self.requests.append(params)
         return {
             "stream": _FakeEventStream(self._turns.pop(0)),
+            "ResponseMetadata": {"RequestId": "fake-request"},
+        }
+
+    def _converse(self, **params: Any) -> dict[str, Any]:
+        self.check_requests.append(params)
+        reply = self._checks[params["system"][0]["text"]]
+        if isinstance(reply, Exception):
+            raise reply
+        return {
+            "output": {"message": {"role": "assistant", "content": [{"text": reply}]}},
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 100, "outputTokens": 1, "totalTokens": 101},
             "ResponseMetadata": {"RequestId": "fake-request"},
         }
 
@@ -216,3 +274,145 @@ class TestBedrockChat:
         await post_chat(provider, "それはなぜ？")
 
         assert "教材検索でエラーが発生しました" in str(provider.requests[0]["messages"])
+
+
+class TestReadReply:
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [("NO", True), (" no.\n", True), ("YES", False), ("NO, because", False), ("", False)],
+    )
+    def test_NO_だけの応答を答えなしと読む(self, reply: str, expected: bool) -> None:
+        assert is_no(reply) is expected
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            ('{"quote": "", "answerable": false}', True),
+            ('```json\n{"quote": "", "answerable": false}\n```', True),
+            ('{"quote": "本文", "answerable": true}', False),
+            ('{"quote": "途中で切れた', False),
+            ('{"quote": ""}', False),
+            ('{"answerable": "false"}', False),
+            ("答えはありません", False),
+        ],
+    )
+    def test_answerable_が_false_の_JSON_だけを答えなしと読む(
+        self, reply: str, expected: bool
+    ) -> None:
+        assert lacks_quote(reply) is expected
+
+
+class TestAnswerability:
+    """検索した教材に答えがない質問には、モデルに答えさせず、決まった文を返す"""
+
+    async def test_教材に答えがなければ決まった文だけを返し出典を付けない(
+        self, post_chat: Any
+    ) -> None:
+        provider = _FakeBedrockProvider([], FakeEmbedder(), _NO_ANSWER)
+
+        events = await post_chat(provider, "パーセプトロンの特許は誰が持っていますか")
+
+        assert _answer(events).startswith(
+            "入力された内容は、教材で答えが確認できる質問ではありませんでした。"
+        )
+        assert provider.requests == []
+        assert [e for e in events if "source" in e["type"]] == []
+        assert events[-1]["type"] == "finish"
+
+    async def test_日本語でない質問には英語の決まった文を返す(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([], FakeEmbedder(), _NO_ANSWER)
+
+        events = await post_chat(provider, "Who owns the perceptron patent?")
+
+        assert _answer(events).startswith(
+            "What you entered was not a question whose answer can be confirmed in the course materials."
+        )
+
+    async def test_見分けには質問と検索した教材を渡す(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([], FakeEmbedder(), _NO_ANSWER)
+
+        await post_chat(provider, "パーセプトロンの特許は誰が持っていますか")
+
+        sent = {r["system"][0]["text"]: str(r["messages"]) for r in provider.check_requests}
+        for instructions in (HAS_ANSWER_INSTRUCTIONS, QUOTE_ANSWER_INSTRUCTIONS):
+            assert "特許は誰が" in sent[instructions]
+            assert "最も単純なニューラルネットワーク" in sent[instructions]
+        assert "特許は誰が" in sent[MATERIAL_QUESTION_INSTRUCTIONS]
+        assert "最も単純なニューラルネットワーク" not in sent[MATERIAL_QUESTION_INSTRUCTIONS]
+
+    @pytest.mark.parametrize(
+        "check",
+        [
+            {HAS_ANSWER_INSTRUCTIONS: "YES"},
+            {QUOTE_ANSWER_INSTRUCTIONS: '{"quote": "本文", "answerable": true}'},
+            {QUOTE_ANSWER_INSTRUCTIONS: "読み取れない応答"},
+            {MATERIAL_QUESTION_INSTRUCTIONS: "NO"},
+            {HAS_ANSWER_INSTRUCTIONS: RuntimeError("見分けの呼び出しに失敗")},
+        ],
+        ids=["片方がある", "引用がある", "読み取れない", "教材への質問ではない", "失敗した"],
+    )
+    async def test_答えがないと言い切れなければモデルに答えさせる(
+        self, post_chat: Any, check: dict[str, str | Exception]
+    ) -> None:
+        provider = _FakeBedrockProvider(
+            [_text_turn("答えです。")], FakeEmbedder(), _NO_ANSWER | check
+        )
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか")
+
+        assert _answer(events) == "答えです。"
+
+    async def test_検索に失敗したときは見分けをせずモデルに伝えさせる(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider(
+            [_text_turn("参照できません。")], _FailingEmbedder(), _NO_ANSWER
+        )
+
+        events = await post_chat(provider, "パーセプトロンとは何ですか")
+
+        assert _answer(events) == "参照できません。"
+        assert provider.check_requests == []
+
+    async def test_2_回目の質問でも見分ける(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([], FakeEmbedder(), _NO_ANSWER)
+
+        events = await post_chat(provider, "パーセプトロンの特許は？", "学習率の特許は？")
+
+        assert _answer(events).startswith(
+            "入力された内容は、教材で答えが確認できる質問ではありませんでした。"
+        )
+        assert len(provider.check_requests) == 6
+
+    async def test_両方の検索で見つかった教材は見分けに_1_度だけ渡す(self, post_chat: Any) -> None:
+        provider = _FakeBedrockProvider([], FakeEmbedder(), _NO_ANSWER)
+
+        await post_chat(provider, "パーセプトロンの特許は誰が持っていますか")
+
+        sent = {r["system"][0]["text"]: str(r["messages"]) for r in provider.check_requests}
+        materials = sent[HAS_ANSWER_INSTRUCTIONS]
+        refs = re.findall(r"\[quri:source:S\d+\]", materials)
+        assert refs
+        assert len(refs) == len(set(refs))
+
+    async def test_見分けに使ったトークンを回答の使用量に含める(self) -> None:
+        async def answer(_messages: Any, _info: Any) -> AsyncIterator[str]:
+            yield "答え"
+
+        usage = RunUsage()
+        model = AnswerabilityCheckedModel(
+            FunctionModel(
+                lambda _messages, _info: ModelResponse(parts=[TextPart("YES")]),
+                stream_function=answer,
+            )
+        )
+        messages: list[ModelMessage] = [
+            ModelRequest(parts=[UserPromptPart("質問")]),
+            ModelResponse(parts=[ToolCallPart("keyword_search", {}, "1")]),
+            ModelRequest(parts=[ToolReturnPart("keyword_search", "本文", "1")]),
+        ]
+        run_context = RunContext(deps=None, model=model, usage=usage)
+
+        async with model.request_stream(messages, None, ModelRequestParameters(), run_context):
+            pass
+
+        assert usage.input_tokens > 0
+        assert usage.output_tokens >= 3

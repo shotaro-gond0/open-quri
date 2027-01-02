@@ -7,6 +7,7 @@ from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.models.openai import OpenAIResponsesModel
 
 from src.config import AgentSettings
+from src.infrastructure.answerability import AnswerabilityCheckedModel
 from src.infrastructure.bedrock_chat import SearchFirstModel
 from src.infrastructure.bedrock_embeddings import NovaEmbedder, TitanEmbedder
 from src.infrastructure.embeddings import GeminiEmbedder, OpenAIEmbedder
@@ -49,9 +50,10 @@ class TestBedrockLlmProvider:
 
         model = provider.create_chat_model("amazon.nova-lite-v1:0")
 
-        # 必ず教材を検索してから答えさせるため、Bedrock のモデルを包んでいる
+        # 必ず教材を検索し、答えの有無を見分けてから答えさせるため、Bedrock のモデルを包んでいる
         assert isinstance(model, SearchFirstModel)
-        assert isinstance(model.wrapped, BedrockConverseModel)
+        assert isinstance(model.wrapped, AnswerabilityCheckedModel)
+        assert isinstance(model.wrapped.wrapped, BedrockConverseModel)
         assert model.model_name == "amazon.nova-lite-v1:0"
 
     def test_設定に応じて埋め込みモデルを選ぶ(self) -> None:
