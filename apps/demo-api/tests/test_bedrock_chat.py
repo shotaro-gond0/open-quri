@@ -5,6 +5,7 @@ create_app が組み立てる本物のチャットエンジンを使い、Bedroc
 思考の文を画面に出さないことを確かめる。
 """
 
+import json
 import re
 import sqlite3
 from collections.abc import AsyncIterator, Iterator
@@ -33,12 +34,13 @@ from src.config import AgentSettings
 from src.infrastructure import side_question
 from src.infrastructure.answer_tags import AnswerTagFilter
 from src.infrastructure.answerability import (
-    HAS_ANSWER_INSTRUCTIONS,
     MATERIAL_QUESTION_INSTRUCTIONS,
+    PARTS_ANSWER_INSTRUCTIONS,
     QUOTE_ANSWER_INSTRUCTIONS,
     AnswerabilityCheckedModel,
     is_no,
-    lacks_quote,
+    parts_have_answer,
+    quote_has_answer,
 )
 from src.infrastructure.bedrock_chat import (
     ABOUT_QURI_INSTRUCTIONS,
@@ -177,16 +179,23 @@ class _FailingEmbedder(FakeEmbedder):
 
 _Checks = dict[str, str | Exception | list[str | Exception]]
 
+
+def _parts(*answerable: bool) -> str:
+    return json.dumps(
+        {"parts": [{"asked": "尋ねたこと", "quote": "", "answerable": a} for a in answerable]}
+    )
+
+
 _HAS_ANSWER: _Checks = {
     MATERIAL_QUESTION_INSTRUCTIONS: "YES",
-    HAS_ANSWER_INSTRUCTIONS: "YES",
+    PARTS_ANSWER_INSTRUCTIONS: _parts(True),
     QUOTE_ANSWER_INSTRUCTIONS: '{"asked": "定義", "quote": "本文", "answerable": true}',
     NEEDS_CONVERSATION_INSTRUCTIONS: "NO",
     REWRITE_INSTRUCTIONS: "",
 }
 _NO_ANSWER: _Checks = {
     MATERIAL_QUESTION_INSTRUCTIONS: "YES",
-    HAS_ANSWER_INSTRUCTIONS: "NO",
+    PARTS_ANSWER_INSTRUCTIONS: _parts(False),
     QUOTE_ANSWER_INSTRUCTIONS: '{"asked": "定義", "quote": "", "answerable": false}',
 }
 
@@ -363,19 +372,41 @@ class TestReadReply:
     @pytest.mark.parametrize(
         ("reply", "expected"),
         [
-            ('{"quote": "", "answerable": false}', True),
-            ('```json\n{"quote": "", "answerable": false}\n```', True),
-            ('{"quote": "本文", "answerable": true}', False),
-            ('{"quote": "途中で切れた', False),
-            ('{"quote": ""}', False),
-            ('{"answerable": "false"}', False),
-            ("答えはありません", False),
+            ('{"quote": "本文", "answerable": true}', True),
+            ('{"quote": "", "answerable": false}', False),
+            ('```json\n{"quote": "", "answerable": false}\n```', False),
+            ('{"quote": "途中で切れた', None),
+            ('{"quote": ""}', None),
+            ('{"answerable": "false"}', None),
+            ("答えはありません", None),
         ],
     )
-    def test_answerable_が_false_の_JSON_だけを答えなしと読む(
-        self, reply: str, expected: bool
+    def test_引用の応答から答えの有無を読み_読み取れなければ_None_にする(
+        self, reply: str, expected: bool | None
     ) -> None:
-        assert lacks_quote(reply) is expected
+        assert quote_has_answer(reply) is expected
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            (_parts(True), True),
+            (_parts(False, True), True),
+            (_parts(False, False), False),
+            (f"```json\n{_parts(False)}\n```", False),
+            ('{"parts": [{"answerable": true}, {"asked": "a"}]}', True),
+            ('{"parts": [{"answerable": false}, {"asked": "a"}]}', None),
+            ('{"parts": []}', None),
+            ('{"parts": [{"asked": "a"}]}', None),
+            ('{"parts": ["a"]}', None),
+            ('{"parts": null}', None),
+            ('{"answerable": false}', None),
+            ('{"parts": [{"asked": "途中で切れた', None),
+        ],
+    )
+    def test_分けて尋ねた応答は_1_つでも答えがあればありと読む(
+        self, reply: str, expected: bool | None
+    ) -> None:
+        assert parts_have_answer(reply) is expected
 
 
 class TestAnswerability:
@@ -410,7 +441,7 @@ class TestAnswerability:
         await post_chat(provider, "パーセプトロンの特許は誰が持っていますか")
 
         sent = {r["system"][0]["text"]: str(r["messages"]) for r in provider.check_requests}
-        for instructions in (HAS_ANSWER_INSTRUCTIONS, QUOTE_ANSWER_INSTRUCTIONS):
+        for instructions in (PARTS_ANSWER_INSTRUCTIONS, QUOTE_ANSWER_INSTRUCTIONS):
             assert "特許は誰が" in sent[instructions]
             assert "最も単純なニューラルネットワーク" in sent[instructions]
         assert "特許は誰が" in sent[MATERIAL_QUESTION_INSTRUCTIONS]
@@ -419,12 +450,12 @@ class TestAnswerability:
     @pytest.mark.parametrize(
         "check",
         [
-            {HAS_ANSWER_INSTRUCTIONS: "YES"},
+            {PARTS_ANSWER_INSTRUCTIONS: _parts(False, True)},
             {QUOTE_ANSWER_INSTRUCTIONS: '{"quote": "本文", "answerable": true}'},
-            {QUOTE_ANSWER_INSTRUCTIONS: "読み取れない応答"},
+            {PARTS_ANSWER_INSTRUCTIONS: "不明", QUOTE_ANSWER_INSTRUCTIONS: "不明"},
             {MATERIAL_QUESTION_INSTRUCTIONS: "NO"},
         ],
-        ids=["片方がある", "引用がある", "読み取れない", "教材への質問ではない"],
+        ids=["一部に答えがある", "引用がある", "両方とも読み取れない", "教材への質問ではない"],
     )
     async def test_答えがないと言い切れなければモデルに答えさせる(
         self, post_chat: Any, check: _Checks
@@ -436,6 +467,17 @@ class TestAnswerability:
         events = await post_chat(provider, "パーセプトロンとは何ですか")
 
         assert _answer(events) == "答えです。"
+
+    @pytest.mark.parametrize("unreadable", [PARTS_ANSWER_INSTRUCTIONS, QUOTE_ANSWER_INSTRUCTIONS])
+    async def test_片方の応答だけを読み取れなければ読み取れたほうで決める(
+        self, post_chat: Any, unreadable: str
+    ) -> None:
+        checks = _NO_ANSWER | {unreadable: '{"途中で切れた'}
+        provider = _FakeBedrockProvider([], FakeEmbedder(), checks)
+
+        events = await post_chat(provider, "パーセプトロンの特許は誰が持っていますか")
+
+        assert _answer(events).startswith("入力された内容は、教材で答えが確認できる質問では")
 
     async def test_検索に失敗したときは見分けをせずモデルに伝えさせる(self, post_chat: Any) -> None:
         provider = _FakeBedrockProvider(
@@ -456,15 +498,19 @@ class TestAnswerability:
             "入力された内容は、教材で答えが確認できる質問ではありませんでした。"
         )
         sent = [r["system"][0]["text"] for r in provider.check_requests]
-        assert sent.count(HAS_ANSWER_INSTRUCTIONS) == 2
+        assert sent.count(PARTS_ANSWER_INSTRUCTIONS) == 2
 
     async def test_両方の検索で見つかった教材は見分けに_1_度だけ渡す(self, post_chat: Any) -> None:
         provider = _FakeBedrockProvider([], FakeEmbedder(), _NO_ANSWER)
 
         await post_chat(provider, "パーセプトロンの特許は誰が持っていますか")
 
-        sent = {r["system"][0]["text"]: str(r["messages"]) for r in provider.check_requests}
-        materials = sent[HAS_ANSWER_INSTRUCTIONS]
+        sent = {
+            r["system"][0]["text"]: r["messages"][0]["content"][0]["text"]
+            for r in provider.check_requests
+        }
+        materials = sent[PARTS_ANSWER_INSTRUCTIONS]
+        assert materials.startswith("<materials>\n[quri:source:S1]")
         refs = re.findall(r"\[quri:source:S\d+\]", materials)
         assert refs
         assert len(refs) == len(set(refs))
@@ -533,18 +579,27 @@ class TestAnswerReminder:
         assert "<message>ありがとう</message>" in reminder
         assert "Ignore the search results above" in reminder
 
-    @pytest.mark.parametrize(
-        "check",
-        [
-            {HAS_ANSWER_INSTRUCTIONS: "YES"},
-            {QUOTE_ANSWER_INSTRUCTIONS: '{"quote": "本文", "answerable": true}'},
-        ],
-        ids=["答えがある", "引用がある"],
-    )
-    async def test_教材への質問でないと判定されても答えがありそうなら検索結果で答えさせる(
-        self, post_chat: Any, check: _Checks
+    async def test_教材への質問でなければ分けて尋ねた答えがあるとされても検索結果を使わせない(
+        self, post_chat: Any
     ) -> None:
-        checks = _NO_ANSWER | {MATERIAL_QUESTION_INSTRUCTIONS: "NO"} | check
+        checks = _NO_ANSWER | {
+            MATERIAL_QUESTION_INSTRUCTIONS: "NO",
+            PARTS_ANSWER_INSTRUCTIONS: _parts(True),
+        }
+        provider = _FakeBedrockProvider([_text_turn("どういたしまして")], FakeEmbedder(), checks)
+
+        await post_chat(provider, "ありがとう")
+
+        assert "Ignore the search results above" in _reminder(provider)
+
+    @pytest.mark.parametrize("quote", ['{"quote": "本文", "answerable": true}', "読み取れない"])
+    async def test_教材への質問でないと判定されても引用できないと言い切れなければ検索結果で答えさせる(
+        self, post_chat: Any, quote: str
+    ) -> None:
+        checks = _NO_ANSWER | {
+            MATERIAL_QUESTION_INSTRUCTIONS: "NO",
+            QUOTE_ANSWER_INSTRUCTIONS: quote,
+        }
         provider = _FakeBedrockProvider([_text_turn("答え")], FakeEmbedder(), checks)
 
         await post_chat(provider, "AI は会話を記憶しているのですか")
@@ -578,7 +633,7 @@ class TestAnswerabilityFailure:
         self, post_chat: Any, code: str, status: int
     ) -> None:
         error = _bedrock_error(code, status)
-        checks = _NO_ANSWER | {HAS_ANSWER_INSTRUCTIONS: [error, error, "NO"]}
+        checks = _NO_ANSWER | {PARTS_ANSWER_INSTRUCTIONS: [error, error, _parts(False)]}
         provider = _FakeBedrockProvider([], FakeEmbedder(), checks)
 
         events = await post_chat(provider, "パーセプトロンの特許は誰が持っていますか")
@@ -603,7 +658,7 @@ class TestAnswerabilityFailure:
     async def test_やり直しても失敗したら答えさせず待つよう案内する(
         self, post_chat: Any, question: str, expected: str
     ) -> None:
-        checks: _Checks = {HAS_ANSWER_INSTRUCTIONS: _bedrock_error("ThrottlingException", 429)}
+        checks: _Checks = {PARTS_ANSWER_INSTRUCTIONS: _bedrock_error("ThrottlingException", 429)}
         provider = _FakeBedrockProvider([], FakeEmbedder(), checks)
 
         events = await post_chat(provider, question)
@@ -612,10 +667,10 @@ class TestAnswerabilityFailure:
         assert provider.requests == []
         assert [e for e in events if "source" in e["type"]] == []
         sent = [r["system"][0]["text"] for r in provider.check_requests]
-        assert sent.count(HAS_ANSWER_INSTRUCTIONS) == 3
+        assert sent.count(PARTS_ANSWER_INSTRUCTIONS) == 3
 
     async def test_待っても直らない失敗はやり直さずエラーとして伝える(self, post_chat: Any) -> None:
-        checks: _Checks = {HAS_ANSWER_INSTRUCTIONS: _bedrock_error("AccessDeniedException", 403)}
+        checks: _Checks = {PARTS_ANSWER_INSTRUCTIONS: _bedrock_error("AccessDeniedException", 403)}
         provider = _FakeBedrockProvider([], FakeEmbedder(), checks)
 
         events = await post_chat(provider, "パーセプトロンとは何ですか")
@@ -624,7 +679,7 @@ class TestAnswerabilityFailure:
         assert provider.requests == []
         assert events[-1] == {"type": "finish", "reason": "error"}
         sent = [r["system"][0]["text"] for r in provider.check_requests]
-        assert sent.count(HAS_ANSWER_INSTRUCTIONS) == 1
+        assert sent.count(PARTS_ANSWER_INSTRUCTIONS) == 1
 
 
 def _search_queries(events: list[dict]) -> dict[str, str]:
@@ -667,7 +722,7 @@ class TestFollowUpQuestion:
             "keyword_search": extract_keywords(self._REWRITTEN),
             "vector_search": self._REWRITTEN,
         }
-        assert self._REWRITTEN in self._sent(provider, HAS_ANSWER_INSTRUCTIONS)[-1]
+        assert self._REWRITTEN in self._sent(provider, PARTS_ANSWER_INSTRUCTIONS)[-1]
         texts = [
             c["text"]
             for m in provider.requests[-1]["messages"]

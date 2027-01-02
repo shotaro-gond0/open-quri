@@ -1,8 +1,9 @@
 """検索した教材に質問の答えがあるかを、答える前に見分ける
 
 Nova は、教材に答えがなくても、そう伝えるよう指示しただけでは、関係の薄い教材を根拠のように示して答える。
-そこで、答えの有無だけを別に尋ね、どの聞き方でも「ない」となったときは、モデルに答えさせずに決まった文を返す。
-答えがある質問を断らないことを優先し、応答を読み取れない場合は「ある」とみなす。
+そこで、答えの有無だけを別の 2 つの聞き方で尋ね、どちらも「ない」となったときは、モデルに答えさせずに決まった文を返す。
+片方の応答を読み取れないときは、もう片方だけで決める。両方とも読み取れないときは、答えがある質問を断らないよう
+「ある」とみなす。
 見分けの呼び出しに失敗した場合は、確かめられていない内容を答えさせないよう、待って質問し直すことを案内する。
 モデルに答えさせるときは、見分けの結果に合わせて、検索結果の直後に答え方を書き添える（answer_reminder）。
 """
@@ -49,9 +50,18 @@ _ANSWER_CHECK = (
     "contain the answer. If the question names a specific term or method and the materials never "
     "explain it, the materials do not contain the answer.\n"
 )
-HAS_ANSWER_INSTRUCTIONS = (
-    f"{_ANSWER_CHECK}Reply with exactly one word: YES if the materials contain the answer, "
-    "NO if they do not."
+# 一部だけ答えがある質問を丸ごと断らないよう、聞かれたことを 1 つずつに分けて、それぞれの答えの有無を書かせる
+PARTS_ANSWER_INSTRUCTIONS = (
+    f"{_ANSWER_CHECK}First split the question into the separate things it asks for. Most questions "
+    "ask for one thing; split only when it asks for clearly different pieces of information. Keep "
+    'the full condition of each (for example, "the difference in AWS price between A and B", not '
+    '"A and B").\n'
+    'Reply with one JSON object only: {"parts": [{"asked": "<one specific thing asked for, in a '
+    'few words>", "quote": "<the first 40 characters or fewer of the sentence in the materials '
+    "that directly answers it, copied verbatim, or an empty string if there is "
+    'none>", "answerable": true or false}]}. Set answerable to true only if the quote is about the '
+    "specific thing asked and answers the question. Write Japanese characters as they are, never "
+    "as \\u escapes."
 )
 QUOTE_ANSWER_INSTRUCTIONS = (
     f"{_ANSWER_CHECK}Reply with one JSON object only: "
@@ -60,17 +70,18 @@ QUOTE_ANSWER_INSTRUCTIONS = (
     'empty string if there is none>", "answerable": true or false}. Set answerable to true only '
     "if the quote is about the specific thing asked and answers the question."
 )
-# お礼や言い直しの依頼、Quri 自身についての質問、前の会話に頼る質問は、教材に答えがなくても断らない
+# お礼や言い直しの依頼と、Quri 自身についての質問は、教材に答えがなくても断らない。AI 一般についての質問を、
+# Quri 自身についての質問と取り違えないよう、区別を書く
 MATERIAL_QUESTION_INSTRUCTIONS = (
     "You classify a message that a student typed into the chat of Quri, a learning support app "
-    "for a course. Do not answer the message.\n"
-    "Reply YES if the message, read on its own, asks for specific information or an explanation "
-    "that one would look up in course materials or course documents (concepts, methods, tools, "
-    "schedules, rules, and so on).\n"
-    "Reply NO in any other case: a greeting or thanks; a request to shorten, rephrase, translate, "
-    "or continue the previous answer; a question about the chat assistant itself or how to use "
-    "this app; or a question that cannot be understood without the earlier conversation "
-    "(e.g. it only says 'why is that?' or 'tell me more').\n"
+    "for a course about AI engineering. Do not answer the message.\n"
+    "Reply YES if the message asks for a fact or an explanation about any subject: concepts, "
+    "methods, tools, products, people, numbers, history, schedules, rules, and so on. Questions "
+    "about AI, LLMs, agents, chatbots, or models in general are YES, including yes/no questions "
+    "and questions about how they work.\n"
+    "Reply NO only if the message is a greeting, thanks, or an acknowledgement; a request to "
+    "shorten, rephrase, translate, or continue the previous answer; or a question about Quri "
+    "itself, that is, about you ('you', 'あなた') or how to use this app.\n"
     "Reply with exactly one word: YES or NO."
 )
 
@@ -92,14 +103,34 @@ def is_no(reply: str) -> bool:
     return re.sub(r"\W", "", reply).upper() == "NO"
 
 
-def lacks_quote(reply: str) -> bool:
+def quote_has_answer(reply: str) -> bool | None:
+    """QUOTE_ANSWER_INSTRUCTIONS への応答で、答えがあるとしたか。読み取れなければ None"""
+    return _answerable(_json_object(reply))
+
+
+def parts_have_answer(reply: str) -> bool | None:
+    """PARTS_ANSWER_INSTRUCTIONS への応答で、1 つでも答えがあるとしたか。読み取れなければ None"""
+    parts = _json_object(reply).get("parts")
+    if not isinstance(parts, list) or not parts:
+        return None
+    verdicts = [_answerable(part) for part in parts]
+    if True in verdicts:
+        return True
+    return None if None in verdicts else False
+
+
+def _answerable(value: object) -> bool | None:
+    verdict = value.get("answerable") if isinstance(value, dict) else None
+    return verdict if isinstance(verdict, bool) else None
+
+
+def _json_object(reply: str) -> dict[str, Any]:
+    """応答に書かれた JSON オブジェクト。読み取れなければ空"""
     found = re.search(r"\{.*\}", reply, re.DOTALL)
-    if found is None:
-        return False
     try:
-        return json.loads(found.group(), strict=False).get("answerable") is False
+        return json.loads(found.group(), strict=False) if found else {}
     except ValueError:
-        return False
+        return {}
 
 
 @dataclass(frozen=True)
@@ -114,21 +145,24 @@ class _SearchedQuestion:
 @dataclass(frozen=True)
 class _Verdict:
     is_material_question: bool
-    may_have_answer: bool
-    """2 つの聞き方のどちらかで、答えが「ない」とは言い切れなかった"""
+    parts_have_answer: bool | None
+    """聞かれたことを分けて尋ねたとき、1 つでも答えがあるとしたか。読み取れなければ None"""
+    quote_has_answer: bool | None
+    """答えになる文を引用できるとしたか。読み取れなければ None"""
 
     @property
     def lacks_answer(self) -> bool:
-        return self.is_material_question and not self.may_have_answer
+        answers = {self.parts_have_answer, self.quote_has_answer} - {None}
+        return self.is_material_question and answers == {False}
 
     @property
     def is_other_message(self) -> bool:
         """お礼や言い直しの依頼、Quri 自身についての質問。
 
         教材への質問が「教材への質問ではない」と判定されることがある。検索結果を無視させると答えられなくなるので、
-        答えがありそうなら含めない。
+        引用できないとしたものだけを含める。分けて尋ねる聞き方は、お礼などにも答えがあるとするので使わない。
         """
-        return not self.is_material_question and not self.may_have_answer
+        return not self.is_material_question and self.quote_has_answer is False
 
 
 class AnswerabilityCheckedModel(WrapperModel):
@@ -184,26 +218,24 @@ class AnswerabilityCheckedModel(WrapperModel):
             f"<materials>\n{searched.materials}\n</materials>\n\n"
             f"<question>\n{searched.question}\n</question>"
         )
-        is_material_question, has_answer, quote = await asyncio.gather(
+        material_reply, parts_reply, quote_reply = await asyncio.gather(
             self._ask(MATERIAL_QUESTION_INSTRUCTIONS, searched.question, run_context),
-            self._ask(HAS_ANSWER_INSTRUCTIONS, with_materials, run_context),
+            self._ask(PARTS_ANSWER_INSTRUCTIONS, with_materials, run_context),
             self._ask(QUOTE_ANSWER_INSTRUCTIONS, with_materials, run_context),
         )
-        is_material, no_answer, no_quote = (
-            not is_no(is_material_question),
-            is_no(has_answer),
-            lacks_quote(quote),
+        verdict = _Verdict(
+            is_material_question=not is_no(material_reply),
+            parts_have_answer=parts_have_answer(parts_reply),
+            quote_has_answer=quote_has_answer(quote_reply),
         )
         # 質問や教材の文をログに残さないよう、判定だけを記録する
         logger.info(
-            "答えの有無の見分け: 教材への質問=%s, 答えなし=%s, 引用なし=%s",
-            is_material,
-            no_answer,
-            no_quote,
+            "答えの有無の見分け: 教材への質問=%s, 分けて尋ねた答え=%s, 引用=%s（None は読み取れない）",
+            verdict.is_material_question,
+            verdict.parts_have_answer,
+            verdict.quote_has_answer,
         )
-        return _Verdict(
-            is_material_question=is_material, may_have_answer=not (no_answer and no_quote)
-        )
+        return verdict
 
     async def _ask(
         self, instructions: str, content: str, run_context: RunContext[Any] | None
@@ -231,7 +263,7 @@ def _searched_question(messages: list[ModelMessage]) -> _SearchedQuestion | None
     if not texts or SEARCH_ERROR_MESSAGE in texts:
         return None
     # 2 つの検索で同じ教材が見つかると、同じ出典番号の同じ本文が並ぶので、1 つにまとめる
-    blocks = (b.strip() for text in texts for b in _SOURCE_START.split(text))
+    blocks = (b.strip() for text in texts for b in _SOURCE_START.split(text) if b.strip())
     return _SearchedQuestion(
         asked=asked,
         question=_searched_text(call) or asked,
