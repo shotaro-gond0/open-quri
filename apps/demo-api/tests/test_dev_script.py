@@ -15,16 +15,27 @@ import pytest
 _DEMO_API_DIR = Path(__file__).resolve().parent.parent
 _DEV_SCRIPT = _DEMO_API_DIR.parent.parent / "scripts" / "dev.sh"
 
-# check_settings.py だけは本物の Python で実行し、サーバ（uvicorn）は起動しない
+# check_settings.py だけは本物の Python で実行し、サーバ（uvicorn）は起動しない。
+# 代わりに、サーバと同じ AgentSettings で読んだ索引の場所を記録する
 _FAKE_UV = f"""#!/usr/bin/env bash
 if [ "$1 $2 $3 $4" = "run --quiet --no-build python" ]; then
   shift 4
   exec "{sys.executable}" "$@"
 fi
+"{sys.executable}" -c "from src.config import AgentSettings; print(AgentSettings().index_db_path)" \\
+  > server-index.tmp
+mv server-index.tmp server-index.txt
 """
-# learning-app がどの API に繋がるか（VITE_API_BASE_URL）を記録する。未設定なら MSW モック
+# learning-app がどの API に繋がるか（VITE_API_BASE_URL）を記録する。未設定なら MSW モック。
+# dev.sh は learning-app が終わるとサーバを止めるので、サーバの記録が済むまで待つ
 _FAKE_PNPM = """#!/usr/bin/env bash
 echo "[fake pnpm] $* VITE_API_BASE_URL=${VITE_API_BASE_URL:-}"
+if [ -n "${VITE_API_BASE_URL:-}" ]; then
+  for _ in $(seq 200); do
+    [ -f apps/demo-api/server-index.txt ] && break
+    sleep 0.1
+  done
+fi
 """
 
 
@@ -47,14 +58,16 @@ def fake_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _run_dev(repo: Path, env_file: str) -> str:
+def _run_dev(repo: Path, env_file: str, **env_vars: str) -> str:
     (repo / "apps" / "demo-api" / ".env").write_text(env_file, encoding="utf-8")
     env = {
         "HOME": os.environ.get("HOME", "/tmp"),
         "PATH": f"{repo.parent / 'bin'}{os.pathsep}{os.environ['PATH']}",
+        **env_vars,
     }
     result = subprocess.run(
         ["bash", str(repo / "scripts" / "dev.sh")],
+        cwd=repo,
         env=env,
         capture_output=True,
         text=True,
@@ -62,6 +75,14 @@ def _run_dev(repo: Path, env_file: str) -> str:
         check=True,
     )
     return result.stdout
+
+
+_OPENAI_ENV = "OPENAI_API_KEY=sk-fake\nANSWER_AGENT_MODEL_NAME=gpt-5.4\n"
+
+
+def _server_index(repo: Path) -> str:
+    """起動したサーバが使う索引の場所"""
+    return (repo / "apps" / "demo-api" / "server-index.txt").read_text().strip()
 
 
 class TestDevScript:
@@ -100,4 +121,40 @@ class TestDevScript:
 
         assert "MSW モックモードで起動します" in out
         assert "  - GEMINI_API_KEY が設定されていません（LLM_PROVIDER=gemini）。" in out
+        assert "[fake pnpm] --filter learning-app dev VITE_API_BASE_URL=\n" in out
+
+    def test_envのINDEX_DB_PATHの索引でdemo_apiを起動する(self, fake_repo: Path) -> None:
+        (fake_repo / "apps" / "demo-api" / "data" / "other.sqlite").touch()
+
+        _run_dev(fake_repo, f"{_OPENAI_ENV}INDEX_DB_PATH=data/other.sqlite  # 別の索引\n")
+
+        assert _server_index(fake_repo) == "data/other.sqlite"
+
+    def test_環境変数のINDEX_DB_PATHはenvより優先する(self, fake_repo: Path) -> None:
+        for name in ("from-env-file.sqlite", "from-env-var.sqlite"):
+            (fake_repo / "apps" / "demo-api" / "data" / name).touch()
+
+        _run_dev(
+            fake_repo,
+            f"{_OPENAI_ENV}INDEX_DB_PATH=data/from-env-file.sqlite\n",
+            INDEX_DB_PATH="data/from-env-var.sqlite",
+        )
+
+        assert _server_index(fake_repo) == "data/from-env-var.sqlite"
+
+    def test_INDEX_DB_PATHの指定がなければ既定の索引でdemo_apiを起動する(
+        self, fake_repo: Path
+    ) -> None:
+        _run_dev(fake_repo, _OPENAI_ENV)
+
+        assert _server_index(fake_repo) == "data/index.sqlite"
+
+    def test_envのINDEX_DB_PATHに索引がなければその場所を示してモックモードで起動する(
+        self, fake_repo: Path
+    ) -> None:
+        out = _run_dev(fake_repo, f"{_OPENAI_ENV}INDEX_DB_PATH=data/missing.sqlite\n")
+
+        missing = fake_repo / "apps" / "demo-api" / "data" / "missing.sqlite"
+        assert "MSW モックモードで起動します" in out
+        assert f"  - 教材索引が見つかりません: {missing}" in out
         assert "[fake pnpm] --filter learning-app dev VITE_API_BASE_URL=\n" in out

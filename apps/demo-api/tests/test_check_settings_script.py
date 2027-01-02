@@ -13,14 +13,17 @@ from scripts.check_settings import main
 
 @pytest.fixture(autouse=True)
 def _isolate_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """開発者の .env や環境変数の設定を読まないようにする"""
+    """開発者の .env や環境変数の設定を読まないようにし、既定の場所に索引を置く"""
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "index.sqlite").touch()
     for name in (
         "LLM_PROVIDER",
         "OPENAI_API_KEY",
         "GEMINI_API_KEY",
         "ANSWER_AGENT_MODEL_NAME",
         "AWS_PROFILE",
+        "INDEX_DB_PATH",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -112,3 +115,15 @@ class TestCheckSettingsScript:
         assert exit_code == 1
         assert "LLM_PROVIDER" in out
         assert "'openai', 'gemini' or 'bedrock'" in out
+
+    def test_APIキーと索引の両方がなければ両方を示して失敗する(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _write_env(tmp_path, "ANSWER_AGENT_MODEL_NAME=gpt-5.4\nINDEX_DB_PATH=data/missing.sqlite\n")
+
+        exit_code = main()
+
+        out = capsys.readouterr().out
+        assert exit_code == 1
+        assert "OPENAI_API_KEY" in out
+        assert f"教材索引が見つかりません: {tmp_path / 'data' / 'missing.sqlite'}" in out

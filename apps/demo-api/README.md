@@ -118,7 +118,7 @@ learning-app を**ローカル demo-api モード**（Auth0 なし・このサ�
 ブラウザから教材検索つきチャットを通しで試せます。
 
 いちばん簡単なのはリポジトリルートの `pnpm dev` です。demo-api の前提
-（`uv` / `LLM_PROVIDER` に対応する API キー / `ANSWER_AGENT_MODEL_NAME` / `data/index.sqlite`）が揃っていれば、
+（`uv` / `LLM_PROVIDER` に対応する API キー / `ANSWER_AGENT_MODEL_NAME` / `INDEX_DB_PATH` の教材索引）が揃っていれば、
 demo-api（`http://localhost:8001`）と learning-app（`http://localhost:5173`）を同時に起動し、
 `VITE_API_BASE_URL=http://localhost:8001` を渡してローカル demo-api モードで繋ぎます
 （揃っていなければ MSW モックモードにフォールバック）。手順の全体像はルートの
@@ -405,7 +405,7 @@ src/infrastructure/
   llm_provider.py              # LLM_PROVIDER ごとのチャットモデルと Embedder の組み立て
   retrieval/sqlite_retriever.py  # keyword / vector の Retriever 実装
 scripts/build_index.py         # 索引ビルド CLI
-scripts/check_settings.py      # pnpm dev の事前チェック（サーバと同じ設定の読み込みで確かめる）
+scripts/check_settings.py      # pnpm dev の事前チェック（サーバと同じ設定の読み込みで、設定と索引を確かめる）
 ```
 
 検索の挙動は matsuolab/quri の検索ツールに合わせています:

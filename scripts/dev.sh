@@ -9,23 +9,20 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DEMO_API_DIR="$ROOT/apps/demo-api"
 DEMO_API_PORT="${DEMO_API_PORT:-8001}"
-INDEX_DB_PATH="${INDEX_DB_PATH:-$DEMO_API_DIR/data/index.sqlite}"
 
 missing=()
 
 if ! command -v uv >/dev/null 2>&1; then
   missing+=("uv がインストールされていません（https://docs.astral.sh/uv/ 参照）")
 else
-  # 設定はサーバと同じコード（AgentSettings）で確かめ、.env の解釈を食い違わせない
+  # 設定と教材索引はサーバと同じコード（AgentSettings）で確かめ、.env の解釈を食い違わせない。
+  # ここで索引の場所を決めて環境変数で渡すと、.env の INDEX_DB_PATH より優先されてしまう
   # --no-build で依存の build script を実行しない（workspace のメンバーは uv 0.12.10 以降ならビルドされる）
   check_stderr="$(mktemp)"
   if ! llm_provider="$(cd "$DEMO_API_DIR" && uv run --quiet --no-build python scripts/check_settings.py 2>"$check_stderr")"; then
     missing+=("$(printf '%s\n%s' "$llm_provider" "$(cat "$check_stderr")" | sed '/^$/d')")
   fi
   rm -f "$check_stderr"
-fi
-if [ ! -f "$INDEX_DB_PATH" ]; then
-  missing+=("教材索引が見つかりません: ${INDEX_DB_PATH}（apps/demo-api/README.md の手順で生成）")
 fi
 
 if [ ${#missing[@]} -gt 0 ]; then
@@ -65,7 +62,7 @@ fi
 # システムプロンプト（packages/chat-core）や demo-api のコードを保存すると、demo-api を自動で再起動する
 (
   cd "$DEMO_API_DIR"
-  INDEX_DB_PATH="$INDEX_DB_PATH" exec uv run uvicorn "src.main:create_app" --factory --host 127.0.0.1 --port "$DEMO_API_PORT" \
+  exec uv run uvicorn "src.main:create_app" --factory --host 127.0.0.1 --port "$DEMO_API_PORT" \
     --reload --reload-dir src --reload-dir ../../packages/chat-core/src
 ) &
 DEMO_API_PID=$!
